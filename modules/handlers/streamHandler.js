@@ -2,7 +2,8 @@
 const { StringDecoder } = require('string_decoder');
 const vcpInfoHandler = require('../../vcpInfoHandler.js');
 const roleDivider = require('../roleDivider.js');
-const { formatToolResultBatch, projectToolBatchForUpstream } = require('../toolResultBatch.js');
+const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
+const { matchesNativeToolIsolation } = require('../nativeToolIsolation.js');
 const {
   extractReasoningText,
   removeReasoningFields,
@@ -76,6 +77,7 @@ class StreamHandler {
       roleDividerSwitches,
       roleDividerScanSwitches,
       roleDividerRemoveDisabledTags,
+      touchRequestActivity,
       toolExecutor,
       ToolCallParser,
       abortController,
@@ -128,6 +130,7 @@ class StreamHandler {
     let oneRingAssistantTurnParts = [];
     let validUpstreamTurns = true;
     let completed = false;
+    let upstreamIdleTimedOut = false;
 
     const containsImageUrlPart = (content) => Array.isArray(content) &&
       content.some(part => part?.type === 'image_url' && part.image_url && typeof part.image_url.url === 'string');
@@ -198,20 +201,39 @@ class StreamHandler {
         let clientReasoningEndsWithNewline = false;
 
         let finishReason = null;
+        let nativeFinishReason = null;
         let malformedFunctionCall = false;
         let sawDone = false;
         let invalidPayload = false;
         let hasPayloadError = false;
         let upstreamEnded = false;
+        let sawNativeToolCall = false;
+        const shouldStripNativeTools = (payloadModel) =>
+          matchesNativeToolIsolation(payloadModel || originalBody?.model);
         const result = () => {
+          const firstSettle = !streamSettled;
           streamSettled = true;
           if (toolTailTimer) clearTimeout(toolTailTimer);
+          if (firstSettle && !streamAborted && !sawNativeToolCall && collectedContentThisTurn.trim().length === 0) {
+            console.warn(
+              `[VCP Stream Empty] requestId=${id || 'unknown'} model=${originalBody?.model || 'unknown'} ` +
+              `status=${aiResponse?.status ?? 'unknown'} finishReason=${finishReason || 'none'} ` +
+              `nativeFinishReason=${nativeFinishReason || 'none'} sawDone=${sawDone} ` +
+              `reasoningChars=${message.reasoning_content.length} invalidPayload=${invalidPayload} malformedFC=${malformedFunctionCall}`
+            );
+          }
+          const hasNativeToolCompletion = sawNativeToolCall && (
+            ['tool_calls', 'function_call', 'stop'].includes(finishReason) ||
+            (!finishReason && sawDone)
+          );
           return {
             content: collectedContentThisTurn, message, malformedFunctionCall,
-            streamAborted, hasPayloadError,
-            completed: !streamAborted && !invalidPayload && aiResponse.ok &&
-              collectedContentThisTurn.trim().length > 0 &&
-              (finishReason === 'stop' || (!finishReason && sawDone))
+            streamAborted, hasPayloadError, sawNativeToolCall, finishReason, nativeFinishReason,
+            completed: !streamAborted && !invalidPayload && aiResponse.ok && (
+              (collectedContentThisTurn.trim().length > 0 &&
+                (finishReason === 'stop' || (!finishReason && sawDone))) ||
+              hasNativeToolCompletion
+            )
           };
         };
         const observePayload = (parsedData) => {
@@ -225,8 +247,23 @@ class StreamHandler {
             malformedFunctionCall = true;
             invalidPayload = true;
           }
+          if (!shouldStripNativeTools(parsedData?.model)) {
+            const delta = choice?.delta;
+            const msg = choice?.message;
+            if (
+              (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
+              delta?.function_call ||
+              (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) ||
+              msg?.function_call ||
+              ['tool_calls', 'function_call'].includes(choice?.finish_reason)
+            ) {
+              sawNativeToolCall = true;
+            }
+          }
           const reason = parsedData?.choices?.[0]?.finish_reason;
           if (reason) finishReason = reason;
+          const nativeReason = parsedData?.choices?.[0]?.native_finish_reason;
+          if (nativeReason) nativeFinishReason = nativeReason;
         };
 
         const appendDelta = (delta) => {
@@ -247,16 +284,21 @@ class StreamHandler {
         const transformParsedDataForClient = (parsedData) => {
           if (!parsedData || typeof parsedData !== 'object') return parsedData;
 
+          const stripTools = shouldStripNativeTools(parsedData.model);
+          if (!stripTools && !reasoningToContentEnabled) return parsedData;
+
           const transformed = JSON.parse(JSON.stringify(parsedData));
-          for (const item of transformed.choices || []) {
-            for (const payload of [item.delta, item.message]) {
-              if (!payload || typeof payload !== 'object') continue;
-              delete payload.tool_calls;
-              delete payload.function_call;
-            }
-            // Native FC is not a frontend termination or execution channel in VCP.
-            for (const key of ['finish_reason', 'native_finish_reason']) {
-              if (['tool_calls', 'function_call'].includes(item[key])) item[key] = null;
+          if (stripTools) {
+            for (const item of transformed.choices || []) {
+              for (const payload of [item.delta, item.message]) {
+                if (!payload || typeof payload !== 'object') continue;
+                delete payload.tool_calls;
+                delete payload.function_call;
+              }
+              // Strip hallucinated native FC only for models matched by NativeToolIsolationModels.
+              for (const key of ['finish_reason', 'native_finish_reason']) {
+                if (['tool_calls', 'function_call'].includes(item[key])) item[key] = null;
+              }
             }
           }
           if (!reasoningToContentEnabled) return transformed;
@@ -374,27 +416,15 @@ class StreamHandler {
             if (streamSettled || streamAborted) return;
             if (takeToolTail('upstream_idle')) return;
             console.warn(`[Stream IdleTimeout] No upstream chunk received for ${CHUNK_IDLE_TIMEOUT / 1000}s. Assuming stream stalled. Forcing end.`);
+            upstreamIdleTimedOut = true;
             streamAborted = true;
-            // 通知前端这次流异常结束
-            if (!res.writableEnded && !res.destroyed) {
-              try {
-                const stallPayload = {
-                  id: `chatcmpl-VCP-stall-${Date.now()}`,
-                  object: 'chat.completion.chunk',
-                  created: Math.floor(Date.now() / 1000),
-                  model: originalBody.model || 'unknown',
-                  choices: [{ index: 0, delta: { content: '\n[上游响应超时，流已中断]' }, finish_reason: 'stop' }],
-                };
-                res.write(`data: ${JSON.stringify(stallPayload)}\n\n`);
-                res.write('data: [DONE]\n\n');
-              } catch (e) { /* ignore */ }
-            }
+            const outcome = result();
+            if (keepAliveTimer) clearInterval(keepAliveTimer);
+            abortController?.signal.removeEventListener('abort', abortHandler);
             if (aiResponse.body && !aiResponse.body.destroyed) {
               aiResponse.body.destroy();
             }
-            if (keepAliveTimer) clearInterval(keepAliveTimer);
-            if (abortController?.signal) abortController.signal.removeEventListener('abort', abortHandler);
-            resolve(result());
+            resolve(outcome);
           }, CHUNK_IDLE_TIMEOUT);
         };
         resetChunkIdleTimer(); // 启动首次空闲计时
@@ -428,6 +458,7 @@ class StreamHandler {
         aiResponse.body.on('data', chunk => {
           if (streamSettled || streamAborted) return;
           resetChunkIdleTimer(); // 每收到一个 chunk 就重置空闲计时器
+          touchRequestActivity?.();
 
           const chunkString = decoder.write(chunk);
           sseLineBuffer += chunkString;
@@ -563,6 +594,18 @@ class StreamHandler {
     const processAIResponseStreamHelper = async (aiResponse, isInitialCall) => {
       let data = await readAIResponseStream(aiResponse, isInitialCall);
       if (data.streamAborted) return { ...data, content: '', completed: false };
+      if (
+        !data.malformedFunctionCall &&
+        !data.hasPayloadError &&
+        !data.sawNativeToolCall &&
+        data.finishReason === 'content_filter' &&
+        !data.content.trim() &&
+        !data.message.reasoning_content &&
+        matchesNativeToolIsolation(originalBody?.model)
+      ) {
+        console.warn(`[VCP Stream Recovery] requestId=${id || 'unknown'} hydrogen 上游返回空正文 content_filter，判定为上游映射的 MALFORMED_FUNCTION_CALL，将触发纠偏重发。`);
+        data.malformedFunctionCall = true;
+      }
       if (!data.malformedFunctionCall) return data;
       if (abortController?.signal.aborted || data.streamAborted || res.writableEnded || res.destroyed) return data;
 
@@ -632,6 +675,9 @@ class StreamHandler {
     // --- 初始 AI 调用 ---
     if (DEBUG_MODE) console.log('[VCP Stream Loop] Processing initial AI call.');
     let initialAIResponseData = await processAIResponseStreamHelper(firstAiAPIResponse, true);
+    let lastAIResponseData = initialAIResponseData;
+    let lastTurnSawNativeToolCall = Boolean(initialAIResponseData.sawNativeToolCall);
+    let lastTurnFinishReason = initialAIResponseData.finishReason || null;
     validUpstreamTurns = initialAIResponseData.completed;
     currentAIContentForLoop = initialAIResponseData.content;
     if (writeChatLog) chatLogs.push({ request: originalBody, response: initialAIResponseData.message });
@@ -640,7 +686,7 @@ class StreamHandler {
     }
 
     // --- VCP 循环 ---
-    while (recursionDepth < maxRecursion) {
+    while (!upstreamIdleTimedOut && recursionDepth < maxRecursion) {
       // 检查中止信号
       if (abortController && abortController.signal.aborted) {
         if (DEBUG_MODE) console.log('[VCP Stream Loop] Abort detected, exiting loop.');
@@ -663,15 +709,48 @@ class StreamHandler {
       if (toolCalls.length === 0) {
         if (DEBUG_MODE) console.log('[VCP Stream Loop] No tool calls found. Exiting loop.');
         if (!res.writableEnded) {
-          const finalChunkPayload = {
-            id: `chatcmpl-VCP-final-stop-${Date.now()}`,
-            object: 'chat.completion.chunk',
-            created: Math.floor(Date.now() / 1000),
-            model: originalBody.model,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-          };
           try {
-            res.write(`data: ${JSON.stringify(finalChunkPayload)}\n\n`);
+            if (
+              !lastTurnSawNativeToolCall &&
+              !lastAIResponseData?.streamAborted &&
+              !lastAIResponseData?.malformedFunctionCall &&
+              (!currentAIContentForLoop || !currentAIContentForLoop.trim())
+            ) {
+              const reasonParts = [];
+              if (lastAIResponseData?.finishReason) reasonParts.push(`finish_reason=${lastAIResponseData.finishReason}`);
+              if (lastAIResponseData?.nativeFinishReason) reasonParts.push(`native_finish_reason=${lastAIResponseData.nativeFinishReason}`);
+              if (lastAIResponseData?.message?.reasoning_content?.length > 0) {
+                reasonParts.push(`思考=${lastAIResponseData.message.reasoning_content.length}字`);
+              }
+              if (lastAIResponseData?.hasPayloadError) reasonParts.push('上游payload报错');
+              const emptyReason = reasonParts.length > 0 ? reasonParts.join(', ') : '上游未返回任何正文';
+              res.write(`data: ${JSON.stringify({
+                id: `chatcmpl-VCP-empty-${Date.now()}`,
+                object: 'chat.completion.chunk',
+                created: Math.floor(Date.now() / 1000),
+                model: originalBody.model,
+                choices: [{ index: 0, delta: { content: `\n[上游空回：${emptyReason}]\n` }, finish_reason: null }],
+              })}\n\n`);
+            }
+            if (!lastTurnSawNativeToolCall) {
+              const finalChunkPayload = {
+                id: `chatcmpl-VCP-final-stop-${Date.now()}`,
+                object: 'chat.completion.chunk',
+                created: Math.floor(Date.now() / 1000),
+                model: originalBody.model,
+                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              };
+              res.write(`data: ${JSON.stringify(finalChunkPayload)}\n\n`);
+            } else if (!['tool_calls', 'function_call'].includes(lastTurnFinishReason)) {
+              const finalToolChunkPayload = {
+                id: `chatcmpl-VCP-final-tool-calls-${Date.now()}`,
+                object: 'chat.completion.chunk',
+                created: Math.floor(Date.now() / 1000),
+                model: originalBody.model,
+                choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+              };
+              res.write(`data: ${JSON.stringify(finalToolChunkPayload)}\n\n`);
+            }
             res.write('data: [DONE]\n\n', () => res.end());
           } catch (writeError) {
             console.error('[VCP Stream Loop] Failed to write final chunk:', writeError.message);
@@ -682,8 +761,10 @@ class StreamHandler {
         break;
       }
 
-      const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(toolCalls);
-      const archeryErrorContents = [];
+      const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
+      if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
+      const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
+      const archeryReceiptGroups = [];
       const archeryStatusSummaryItems = [];
       const visibleToolResults = [];
       const emitToolBatch = () => {
@@ -700,20 +781,20 @@ class StreamHandler {
       };
 
       // 执行 Archery 调用
-      const archeryLogs = await Promise.all(archeryCalls.map(async toolCall => {
+      const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
           const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop);
           const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
           if (isError) {
             archeryStatusSummaryItems.push(`${toolCall.name} 调用失败${result.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
-            archeryErrorContents.push({
+            archeryReceiptGroups[index] = { name: toolCall.name, parts: [{
               type: 'text',
               text: `[异步工具 "${toolCall.name}" 返回了错误，请注意]:\n${result.content[0].text}`
-            });
+            }] };
           } else if (result.approvalFeedbackContent?.length) {
             // 用户明确输入的审核留言优先于 archery 静默；只回灌留言，不回灌成功业务输出。
-            archeryErrorContents.push(...result.approvalFeedbackContent);
+            archeryReceiptGroups[index] = { name: toolCall.name, parts: result.approvalFeedbackContent };
           }
 
           const forceThisOne = !shouldShowVCP && toolCall.markHistory;
@@ -727,11 +808,12 @@ class StreamHandler {
           return { tool: toolCall, result: [{ type: 'text', text: String(e.message) }] };
         }
       }));
+      const archeryGroups = archeryReceiptGroups.filter(Boolean);
+      const archeryErrorContents = archeryGroups.flatMap(group => group.parts);
 
       // 处理纯 Archery 的错误或用户审核留言；成功留言不改变工具成功状态。
       if (normalCalls.length === 0 && archeryErrorContents.length > 0) {
-        const errorPayload = `<!-- VCP_TOOL_PAYLOAD -->\n${JSON.stringify(archeryErrorContents)}`;
-        currentMessagesForLoop.push({ role: 'user', content: errorPayload });
+        currentMessagesForLoop.push(await buildToolPayloadMessage(archeryGroups));
 
         if (!res.writableEnded && !res.destroyed) {
           try {
@@ -768,6 +850,8 @@ class StreamHandler {
 
         if (nextAiAPIResponse.ok) {
           let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, false);
+          lastTurnSawNativeToolCall = Boolean(nextAIResponseData.sawNativeToolCall);
+          lastTurnFinishReason = nextAIResponseData.finishReason || null;
           validUpstreamTurns = validUpstreamTurns && nextAIResponseData.completed;
           currentAIContentForLoop = nextAIResponseData.content;
           if (currentAIContentForLoop && currentAIContentForLoop.trim()) {
@@ -808,8 +892,10 @@ class StreamHandler {
         break;
       }
 
-      // 执行普通调用（启动 SSE 保活心跳，防止长耗时工具/RAG刷新/下轮首字等待期间连接空闲断开）
+      // 执行普通调用（启动 SSE 保活心跳并刷新请求活性时间戳，防止长耗时工具/RAG刷新/下轮首字等待期间连接被误判为空闲）
+      touchRequestActivity?.();
       const loopKeepAliveTimer = setInterval(() => {
+        touchRequestActivity?.();
         if (!res.writableEnded && !res.destroyed) {
           try {
             res.write(': vcp-tool-keepalive\n\n');
@@ -824,8 +910,6 @@ class StreamHandler {
         clearInterval(loopKeepAliveTimer);
         throw toolExecErr;
       }
-      const combinedToolResultsForAI = toolResults.map(r => r.content).flat();
-      if (archeryErrorContents.length > 0) combinedToolResultsForAI.push(...archeryErrorContents);
 
       const normalCallLogs = (() => {
         let logs = [];
@@ -874,30 +958,26 @@ class StreamHandler {
         try { emitToolBatch(); } catch (e) {}
       }
 
-      // RAG 刷新
-      const toolResultsTextForRAG = JSON.stringify(combinedToolResultsForAI, (k, v) =>
-        (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
-      );
-
+      // RAG 保留原表示，与发给模型的内容块分开。
       if (RAGMemoRefresh) {
+        const toolResultsTextForRAG = JSON.stringify([
+          ...toolResults.flatMap(result => result.content), ...archeryErrorContents
+        ], (k, v) =>
+          (k === 'url' || k === 'image_url') && typeof v === 'string' && v.startsWith('data:') ? "[Omitted]" : v
+        );
         currentMessagesForLoop = await _refreshRagBlocksIfNeeded(currentMessagesForLoop, {
           lastAiMessage: currentAIContentForLoop,
           toolResultsText: toolResultsTextForRAG
         }, pluginManager, DEBUG_MODE);
       }
 
-      const hasImage = combinedToolResultsForAI.some(item => item.type === 'image_url');
-      const translatedToolResultsForAI = hasImage
-        ? await maybeTranslateToolPayloadMedia([
-          { type: 'text', text: `<!-- VCP_TOOL_PAYLOAD -->\nResults:` },
-          ...combinedToolResultsForAI
-        ])
-        : null;
-      const finalToolPayloadForAI = hasImage
-        ? translatedToolResultsForAI
-        : `<!-- VCP_TOOL_PAYLOAD -->\n${toolResultsTextForRAG}`;
-
-      currentMessagesForLoop.push({ role: 'user', content: finalToolPayloadForAI });
+      currentMessagesForLoop.push(await buildToolPayloadMessage([
+        ...toolResults.map((result, index) => ({
+          name: normalCalls[index]?.name,
+          parts: result.contentForAI ?? result.content
+        })),
+        ...archeryGroups
+      ], maybeTranslateToolPayloadMedia));
 
       if (!res.writableEnded && !res.destroyed) {
         try {
@@ -938,6 +1018,9 @@ class StreamHandler {
       }
 
       let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, false);
+      lastAIResponseData = nextAIResponseData;
+      lastTurnSawNativeToolCall = Boolean(nextAIResponseData.sawNativeToolCall);
+      lastTurnFinishReason = nextAIResponseData.finishReason || null;
       validUpstreamTurns = validUpstreamTurns && nextAIResponseData.completed;
       currentAIContentForLoop = nextAIResponseData.content;
       if (currentAIContentForLoop && currentAIContentForLoop.trim()) {
@@ -957,7 +1040,29 @@ class StreamHandler {
     if (writeChatLog) writeChatLog(originalBody, chatLogs);
     // OneRing 由主流程在整轮完成且响应发送完成后提交。
 
-    if (recursionDepth >= maxRecursion && !res.writableEnded && !res.destroyed) {
+    if (upstreamIdleTimedOut) {
+      // 空闲超时与普通 stop / 轮数上限互斥；这里只写一次下游终态。
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          const stallPayload = {
+            id: `chatcmpl-VCP-stall-${Date.now()}`,
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: originalBody.model || 'unknown',
+            vcp_incomplete: true,
+            choices: [{ index: 0, delta: { content: '\n[上游响应超时，流已中断]' }, finish_reason: 'stop' }],
+          };
+          res.write(`data: ${JSON.stringify(stallPayload)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        } catch (writeError) {
+          console.error('[Stream IdleTimeout] Failed to write final chunk:', writeError.message);
+          if (!res.writableEnded && !res.destroyed) {
+            try { res.end(); } catch { /* The failed response may no longer be writable. */ }
+          }
+        }
+      }
+    } else if (recursionDepth >= maxRecursion && !res.writableEnded && !res.destroyed) {
       try {
         res.write(`data: ${JSON.stringify({
           id: `chatcmpl-VCP-final-length-${Date.now()}`,
