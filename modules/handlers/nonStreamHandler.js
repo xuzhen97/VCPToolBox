@@ -1,8 +1,11 @@
 // modules/handlers/nonStreamHandler.js
 const vcpInfoHandler = require('../../vcpInfoHandler.js');
+const contextBudget = require('../contextBudget.js');
+const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
-const { matchesNativeToolIsolation } = require('../nativeToolIsolation.js');
+const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
+
 const {
   buildClientVisibleContent,
   removeReasoningFields,
@@ -60,17 +63,17 @@ function parseNonStreamResponse(rawResponseText) {
 
 function hasNativeToolCallPayload(message) {
   return (
-    (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) ||
+    (message?.tool_calls != null && (Array.isArray(message.tool_calls) ? message.tool_calls.length > 0 : typeof message.tool_calls === 'object')) ||
     Boolean(message?.function_call && typeof message.function_call === 'object')
   );
 }
 
-function isCompleteNonStreamResponse(readResult, stripNativeTools = false) {
+function isCompleteNonStreamResponse(readResult) {
   const { parsedJson, message, choice } = parseNonStreamResponse(readResult.text);
   if (!readResult.response.ok || readResult.semanticRetryExhausted || !parsedJson || parsedJson.error || !message) {
     return false;
   }
-  if (!stripNativeTools && hasNativeToolCallPayload(message) &&
+  if (hasNativeToolCallPayload(message) &&
       ['tool_calls', 'function_call', 'stop'].includes(choice?.finish_reason)) {
     return true;
   }
@@ -187,6 +190,8 @@ class NonStreamHandler {
       clientIp,
       _refreshRagBlocksIfNeeded,
       fetchWithRetry,
+      budgetGuard,
+      agentDelegation,
       timelineTrace,
       vcpToolUseForbidden,
       apiConnectionTimeoutMs,
@@ -281,10 +286,50 @@ class NonStreamHandler {
     });
     firstAiAPIResponse = firstReadResult.response;
     const aiResponseText = firstReadResult.text;
+    const noteUpstreamUsage = (responseText, isInitial = false) => {
+      try {
+        const usage = JSON.parse(responseText)?.usage;
+        if (isInitial) finalContextStore.recordUpstreamUsage(originalBody.requestId || originalBody.messageId, usage);
+        budgetGuard?.noteUsage(usage, isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
+      } catch (_) { /* 非 JSON 响应没有 usage，面板保留本地估算 */ }
+    };
+    noteUpstreamUsage(aiResponseText, true);
+
+    /**
+     * 工具循环每次再发上游之前的预算检查。超预算时先压缩本轮之前的工具结果，
+     * 仍然超则返回说明文字（调用方把它交给客户端并退出循环）；可以发送时返回 null。
+     */
+    let delegationBudgetStop = null;
+    const checkLoopBudget = (messages) => {
+      if (!budgetGuard?.active) return null;
+      const build = () => projectToolBatchForUpstream({ ...originalBody, messages, stream: false });
+      let body = build();
+      let check = budgetGuard.check(body, 'tool_loop', { silent: budgetGuard.enforcing });
+      if (check.over && budgetGuard.enforcing) {
+        let roundStartIndex = messages.length;
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i]?.role === 'assistant') { roundStartIndex = i; break; }
+        }
+        const slimmed = contextBudget.slimToFit(messages, roundStartIndex, () => budgetGuard.check(build(), 'tool_loop', { silent: true }).over);
+        if (slimmed > 0) {
+          body = build();
+          const before = check.estimated;
+          check = budgetGuard.check(body, 'tool_loop', { silent: true });
+          console.warn(`[ContextBudget] 工具循环超预算，已压缩 ${slimmed} 条较早的工具结果: ${before} -> ${check.estimated} / ${check.limit}`);
+        }
+      }
+      if (check.over && budgetGuard.enforcing) {
+        console.warn(`[ContextBudget] 工具循环已停止: estimated=${check.estimated} limit=${check.limit}`);
+        const breakdown = budgetGuard.breakdown(body);
+        if (agentDelegation) delegationBudgetStop = { stage: 'tool_loop', estimated: check.estimated, limit: check.limit, breakdown };
+        return `\n\n> [!WARNING]\n> ${contextBudget.exceededMessage(check, 'tool_loop', breakdown)}\n`;
+      }
+      budgetGuard.noteRequest(body);
+      return null;
+    };
     let chatLogs = [];
-    const stripInitialNativeTools = matchesNativeToolIsolation(originalBody?.model);
     let oneRingAssistantTurnParts = [];
-    let validUpstreamTurns = isCompleteNonStreamResponse(firstReadResult, stripInitialNativeTools);
+    let validUpstreamTurns = isCompleteNonStreamResponse(firstReadResult);
     let completed = false;
 
     let fullContentFromAI = '';
@@ -324,6 +369,8 @@ class NonStreamHandler {
     const maxRecursion = maxVCPLoopNonStream || 5;
     let conversationHistoryForClient = [];
     let currentAIContentForLoop = fullContentFromAI;
+    let currentParsedResponse = initParsedResponse;
+    let nativeTerminalResponse = null;
     let currentMessagesForNonStreamLoop = originalBody.messages ? JSON.parse(JSON.stringify(originalBody.messages)) : [];
 
     do {
@@ -337,7 +384,38 @@ class NonStreamHandler {
       let anyToolProcessedInCurrentIteration = false;
       conversationHistoryForClient.push(currentAIContentForClient);
 
-      const toolCalls = vcpToolUseForbidden ? [] : ToolCallParser.parse(currentAIContentForLoop);
+      const nativeMessage = currentParsedResponse.message;
+      let nativeCalls = null;
+      let ownedCalls = null;
+      if (validUpstreamTurns && hasNativeToolCallPayload(nativeMessage)) {
+        if (!this.context.ownsNativeVcpTools) {
+          nativeTerminalResponse = currentParsedResponse.parsedJson;
+          completed = true;
+          break;
+        }
+        const batch = admitNativeCalls(entriesOf(nativeMessage), name => !!pluginManager?.getPlugin?.(name));
+        const notice = rejectionNotice(batch, originalBody);
+        if (notice) conversationHistoryForClient.push(notice);
+        if (!vcpToolUseForbidden && batch.calls.length) {
+          nativeCalls = batch.calls;
+          ownedCalls = batch.normalized;
+        } else if (vcpToolUseForbidden || !ToolCallParser.endsWithCompleteToolRequest?.(currentAIContentForLoop)) {
+          completed = false;
+          break;
+        }
+      }
+      const toolCalls = vcpToolUseForbidden ? [] : ownedCalls ?? ToolCallParser.parse(currentAIContentForLoop);
+      const makeAssistantMessage = () => {
+        if (!ownedCalls) return { role: 'assistant', content: currentAIContentForLoop };
+        const { content, reasoning_content, reasoning_details } = nativeMessage;
+        return {
+          role: 'assistant',
+          content: content ?? null,
+          tool_calls: nativeCalls,
+          ...(reasoning_content != null ? { reasoning_content } : {}),
+          ...(reasoning_details != null ? { reasoning_details } : {})
+        };
+      };
 
       if (toolCalls.length > 0) {
         const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
@@ -356,7 +434,7 @@ class NonStreamHandler {
 
             if (isError) {
               archeryStatusSummaryItems.push(`${toolCall.name} 调用失败${result.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
-              archeryReceiptGroups[index] = { name: toolCall.name, parts: [{
+              archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: [{
                 type: 'text',
                 text: `[异步工具 "${toolCall.name}" 返回了错误，请注意]:\n${result.content[0].text}`
               }] };
@@ -367,7 +445,7 @@ class NonStreamHandler {
               }
             } else if (result.approvalFeedbackContent?.length) {
               // 用户明确输入的审核留言优先于 archery 静默；业务成功状态保持不变。
-              archeryReceiptGroups[index] = { name: toolCall.name, parts: result.approvalFeedbackContent };
+              archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
             }
             return { tool: toolCall, result: result.content };
           } catch (e) {
@@ -380,7 +458,7 @@ class NonStreamHandler {
 
         // 处理纯 Archery 的错误或用户审核留言。
         if (normalCalls.length === 0 && archeryErrorContents.length > 0) {
-          let assistantMessages = [{ role: 'assistant', content: currentAIContentForLoop }];
+          let assistantMessages = [makeAssistantMessage()];
           if (enableRoleDivider && enableRoleDividerInLoop) {
             assistantMessages = roleDivider.process(assistantMessages, {
               ignoreList: roleDividerIgnoreList,
@@ -392,13 +470,19 @@ class NonStreamHandler {
           }
           currentMessagesForNonStreamLoop.push(...assistantMessages);
 
-          currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(archeryGroups));
+          if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, archeryGroups));
+          else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(archeryGroups));
 
           if (archeryStatusSummaryItems.length > 0) {
             visibleToolResults.push(`\n[本轮工具调用摘要:]\n${archeryStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
           }
           conversationHistoryForClient.push(formatToolResultBatch(visibleToolResults, enableRoleDivider));
 
+          const archeryBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
+          if (archeryBudgetNotice) {
+            conversationHistoryForClient.push(archeryBudgetNotice);
+            break;
+          }
           const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
           const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
             fetchResponse: () => fetchNonStreamCompletion(recursionBody, `archery_error_depth_${recursionDepth}`),
@@ -413,7 +497,9 @@ class NonStreamHandler {
           if (recursionAiResponse.ok) {
             validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
             const recursionText = recursionReadResult.text;
+            noteUpstreamUsage(recursionText);
             const recursionParsedResponse = extractedResponse(recursionText);
+            currentParsedResponse = recursionParsedResponse;
             const recursionMessage = recursionParsedResponse.message;
             if (recursionMessage) {
               currentAIContentForLoop = '\n' + extractVisibleContent(recursionMessage);
@@ -445,7 +531,7 @@ class NonStreamHandler {
         }
 
         // 执行普通调用
-        let assistantMessages = [{ role: 'assistant', content: currentAIContentForLoop }];
+        let assistantMessages = [makeAssistantMessage()];
         if (enableRoleDivider && enableRoleDividerInLoop) {
           assistantMessages = roleDivider.process(assistantMessages, {
             ignoreList: roleDividerIgnoreList,
@@ -526,14 +612,22 @@ class NonStreamHandler {
           }, pluginManager, DEBUG_MODE);
         }
 
-        currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage([
+        const modelResultGroups = [
           ...toolResults.map((result, index) => ({
             name: normalCalls[index]?.name,
+            callId: normalCalls[index]?.[NATIVE_CALL_ID],
             parts: result.contentForAI ?? result.content
           })),
           ...archeryGroups
-        ], maybeTranslateToolPayloadMedia));
+        ];
+        if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, modelResultGroups));
+        else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia));
 
+        const loopBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
+        if (loopBudgetNotice) {
+          conversationHistoryForClient.push(loopBudgetNotice);
+          break;
+        }
         const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
         const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
           fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`),
@@ -549,7 +643,9 @@ class NonStreamHandler {
 
         validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
         const recursionText = recursionReadResult.text;
+        noteUpstreamUsage(recursionText);
         const recursionParsedResponse = extractedResponse(recursionText);
+        currentParsedResponse = recursionParsedResponse;
         const recursionMessage = recursionParsedResponse.message;
         if (recursionMessage) {
           currentAIContentForLoop = '\n' + extractVisibleContent(recursionMessage);
@@ -581,21 +677,21 @@ class NonStreamHandler {
     const finalContentForClient = conversationHistoryForClient.join('');
     let finalJsonResponse;
     try {
-      finalJsonResponse = JSON.parse(aiResponseText);
-      const stripTools = matchesNativeToolIsolation(finalJsonResponse?.model || originalBody?.model);
+      finalJsonResponse = nativeTerminalResponse || JSON.parse(aiResponseText);
+
       const choice0 = finalJsonResponse.choices?.[0];
       const msg0 = choice0?.message;
-      const preserveNativeToolTurn = !stripTools && recursionDepth === 0 && hasNativeToolCallPayload(msg0);
+      const preserveNativeToolTurn = nativeTerminalResponse !== null;
 
       if (!msg0) {
         finalJsonResponse.choices = [{ message: { content: finalContentForClient } }];
         finalJsonResponse.choices[0].finish_reason = recursionDepth >= maxRecursion ? 'length' : 'stop';
       } else {
-        if (stripTools) {
+        if (!preserveNativeToolTurn) {
           delete msg0.tool_calls;
           delete msg0.function_call;
         }
-        if (!preserveNativeToolTurn || finalContentForClient.length > 0 || msg0.content !== null) {
+        if (!preserveNativeToolTurn || finalContentForClient.trim().length > 0 || msg0.content !== null) {
           msg0.content = finalContentForClient;
         }
         if (reasoningToContentEnabled) {
@@ -616,6 +712,11 @@ class NonStreamHandler {
       finalJsonResponse = {
         choices: [{ index: 0, message: { role: 'assistant', content: finalContentForClient }, finish_reason: recursionDepth >= maxRecursion ? 'length' : 'stop' }]
       };
+    }
+
+    if (delegationBudgetStop) {
+      finalJsonResponse.vcp_incomplete = true;
+      finalJsonResponse.vcp_context_budget = delegationBudgetStop;
     }
 
     if (writeChatLog) writeChatLog(originalBody, chatLogs);

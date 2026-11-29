@@ -8,6 +8,7 @@ const { findLastRealUserMessage } = require('../messageProcessor');
 const toolCallRecordStore = require('../toolCallRecordStore');
 const jevRiverReranker = require('../jevRiverReranker'); // river semantic:N 的级联第二阶段
 const jevToolCallExp = require('../jevToolCallExp');
+const { NATIVE_CALL_ID } = require('../nativeToolLoop');
 
 const VCP_TIMED_CONTACTS_DIR = path.join(__dirname, '..', '..', 'VCPTimedContacts');
 const JEV_PLANNING_ERROR = Symbol('jevPlanningError');
@@ -195,6 +196,9 @@ class ToolExecutor {
       if (!jevToolCallExp.isVirtualToolName(call.name)) return [call];
       try {
         const planned = await jevToolCallExp.plan(call.args?.expression, call);
+        if (planned.length > 0 && call[NATIVE_CALL_ID]) {
+          return planned.map(child => ({ ...child, [NATIVE_CALL_ID]: call[NATIVE_CALL_ID] }));
+        }
         return planned.length > 0 ? planned : [
           { ...call, [JEV_PLANNING_ERROR]: 'JEV 没有生成可执行的真实工具调用。' }
         ];
@@ -592,10 +596,28 @@ class ToolExecutor {
       }
     }
 
+    let contentForAI;
+    const errorResult = parsedPayload?.result;
+    if (errorResult && typeof errorResult === 'object') {
+      const richContent = Array.isArray(errorResult) ? errorResult : (errorResult.data?.content || errorResult.content);
+      if (Array.isArray(richContent) && richContent.length > 0) {
+        contentForAI = richContent;
+      } else {
+        contentForAI = [{ type: 'text', text: JSON.stringify(errorResult, null, 2) }];
+      }
+      const feedbackNote = typeof parsedPayload?.__vcpApprovalFeedback === 'string'
+        ? parsedPayload.__vcpApprovalFeedback.trim()
+        : '';
+      if (feedbackNote && !contentForAI.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.includes(feedbackNote))) {
+        contentForAI = [{ type: 'text', text: `【用户审核留言：已允许工具 "${toolName}" 调用】\n${feedbackNote}` }, ...contentForAI];
+      }
+    }
+
     return {
       success: false,
       error: message,
       content: [{ type: 'text', text: `[错误] ${displayText}` }],
+      ...(contentForAI ? { contentForAI } : {}),
       ...(parsedPayload ? { raw: parsedPayload } : {})
     };
   }
@@ -710,7 +732,10 @@ class ToolExecutor {
 
   async _verifyAuth(args) {
     const realCode = await this.getRealAuthCode(this.debugMode);
-    const provided = args.tool_password;
+    const rawProvided = args.tool_password;
+    const provided = typeof rawProvided === 'number' && Number.isFinite(rawProvided)
+      ? String(rawProvided)
+      : rawProvided;
     delete args.tool_password;
 
     if (!realCode || provided !== realCode) {
