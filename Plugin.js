@@ -14,6 +14,10 @@ const ToolApprovalManager = require('./modules/toolApprovalManager');
 const { hasFoldMarkers, buildDynamicFoldObject } = require('./modules/foldProtocol');
 const { sanitizeToolResult } = require('./modules/toolResultPrivacyGuard');
 const toolCallRecordStore = require('./modules/toolCallRecordStore');
+const { referencesVault } = require('./modules/protectedToolArgs');
+const trust = require('./modules/trustRuntime');
+const { issueCallbackToken } = require('./modules/pluginCallbackCredential');
+const CORE_API_CONFIG_CONSUMERS = new Set(['AgentAssistant', 'AgentDream', 'CapturePreprocessor', 'OneRing', 'VCPBridgeServer', 'VCPTimeLine']);
 const { ToolLifecycleVcpInfo } = require('./modules/toolLifecycleVcpInfo');
 const {
     createDefaultDependencyBridgeRegistry,
@@ -167,6 +171,13 @@ class PluginManager extends EventEmitter {
     }
 
     _sanitizeToolResultForAi(result) {
+        try {
+            if (referencesVault(result) || trust.containsVaultMarker(result)) {
+                return { status: 'error', plugin_execution_error: 'Tool output blocked: protected credential material.' };
+            }
+        } catch {
+            return { status: 'error', plugin_execution_error: 'Tool output blocked: protection check failed.' };
+        }
         try {
             const privacyConfig = this.toolApprovalManager?.getPrivacyProtectionConfig
                 ? this.toolApprovalManager.getPrivacyProtectionConfig()
@@ -1024,7 +1035,7 @@ class PluginManager extends EventEmitter {
                 try {
                     const initialConfig = this._getPluginConfig(manifest);
                     initialConfig.PORT = process.env.PORT;
-                    initialConfig.Key = process.env.Key;
+                    if (CORE_API_CONFIG_CONSUMERS.has(pluginName)) initialConfig.Key = trust.apiKey();
                     initialConfig.PROJECT_BASE_PATH = this.projectBasePath;
 
                     const dependencies = await this.dependencyBridgeRegistry.buildDependencies(
@@ -1328,6 +1339,9 @@ class PluginManager extends EventEmitter {
     }
 
     async processToolCall(toolName, toolArgs, requestIp = null, sourceNode = null, executionOptions = {}) {
+        if (referencesVault(toolArgs) || trust.shellInputReferencesVaultDirectory(toolName, toolArgs)) {
+            throw new Error('Tool arguments reference a protected resource.');
+        }
         const shouldManageToolCallRecord = !executionOptions?.toolCallRecordHandle;
         const managedToolCallRecord = shouldManageToolCallRecord
             ? toolCallRecordStore.beginRecord({ toolName, args: toolArgs || {}, requestIp, sourceNode })
@@ -1526,7 +1540,7 @@ class PluginManager extends EventEmitter {
                             : { original_plugin_output: originalShortCircuitResult }),
                         __vcpApprovalFeedback: approvalFeedback
                     })
-                    : originalShortCircuitResult;
+                    : this._sanitizeToolResultForAi(originalShortCircuitResult);
                 this.toolLifecycleVcpInfo.emit(lifecycleContext, 'success', {
                     result: shortCircuitResult
                 });
@@ -1612,6 +1626,13 @@ class PluginManager extends EventEmitter {
             return sanitizedResult;
 
         } catch (e) {
+            try {
+                if (referencesVault(e) || trust.containsVaultMarker(e)) {
+                    e = new Error('Tool output blocked: protected credential material.');
+                }
+            } catch {
+                e = new Error('Tool output blocked: protection check failed.');
+            }
             this.toolLifecycleVcpInfo.emit(lifecycleContext, 'error', { error: e });
             console.error(`[PluginManager processToolCall] Error during execution for plugin ${toolName}:`, e.message);
             let errorObject;
@@ -1645,7 +1666,14 @@ class PluginManager extends EventEmitter {
     }
 
     async executePlugin(pluginName, inputData, requestIp = null, executionOptions = {}) {
+        if (trust.shellInputReferencesVaultDirectory(pluginName, inputData)) {
+            throw new Error('Tool arguments reference a protected resource.');
+        }
         const plugin = this.plugins.get(pluginName);
+        if (plugin && pluginName === 'ServerPowerShellExecutor' &&
+            await trust.shouldBlockPowerShellVaultRead(inputData, plugin.basePath)) {
+            throw new Error('PowerShell command blocked by protected-directory review.');
+        }
         if (!plugin) {
             // This case should ideally be caught by processToolCall before calling executePlugin
             throw new Error(`[PluginManager executePlugin] Plugin "${pluginName}" not found.`);
@@ -1728,15 +1756,16 @@ class PluginManager extends EventEmitter {
             console.log(`[PluginManager] 跳过向非白名单插件 ${pluginName} 注入 LOG_MONITOR_SOCK`);
         }
 
-        // Pass CALLBACK_BASE_URL and PLUGIN_NAME to asynchronous plugins
-        if (plugin.pluginType === 'asynchronous') {
+        const callbackToken = issueCallbackToken(pluginName);
+        if (plugin.pluginType === 'asynchronous' || callbackToken) {
             const callbackBaseUrl = pluginConfig.CALLBACK_BASE_URL || process.env.CALLBACK_BASE_URL; // Prefer plugin-specific, then global
             if (callbackBaseUrl) {
                 additionalEnv.CALLBACK_BASE_URL = callbackBaseUrl;
             } else {
                 if (this.debugMode) console.warn(`[PluginManager executePlugin] CALLBACK_BASE_URL not configured for asynchronous plugin ${pluginName}. Callback functionality might be impaired.`);
             }
-            additionalEnv.PLUGIN_NAME_FOR_CALLBACK = pluginName; // Pass the plugin's name
+            additionalEnv.PLUGIN_NAME_FOR_CALLBACK = pluginName;
+            if (callbackToken) additionalEnv.VCP_PLUGIN_CALLBACK_TOKEN = callbackToken;
         }
 
         // Force Python stdio encoding to UTF-8
@@ -1744,7 +1773,7 @@ class PluginManager extends EventEmitter {
         const finalEnv = { ...envForProcess, ...additionalEnv };
 
         if (this.debugMode && plugin.pluginType === 'asynchronous') {
-            console.log(`[PluginManager executePlugin] Final ENV for async plugin ${pluginName}:`, JSON.stringify(finalEnv, null, 2).substring(0, 500) + "...");
+            console.log(`[PluginManager executePlugin] Prepared environment for async plugin ${pluginName}.`);
         }
 
         return new Promise((resolve, reject) => {
@@ -2195,11 +2224,37 @@ class PluginManager extends EventEmitter {
 
     // 新增：更新分布式静态占位符
     updateDistributedStaticPlaceholders(serverId, serverName, placeholders) {
-        if (this.debugMode) {
-            console.log(`[PluginManager] Updating static placeholders from distributed server ${serverName} (${serverId})`);
+        if (!placeholders || typeof placeholders !== 'object' || Array.isArray(placeholders)) return false;
+        const updates = Object.entries(placeholders);
+        if (updates.length > 64) return false;
+
+        const owned = new Set();
+        let distributedCount = 0;
+        for (const [key, entry] of this.staticPlaceholderValues) {
+            if (entry?.serverId && entry.serverId !== 'local') distributedCount++;
+            if (entry?.serverId === serverId) owned.add(key);
         }
 
-        for (const [placeholder, value] of Object.entries(placeholders)) {
+        const staged = new Map();
+        for (const [key, value] of updates) {
+            const placeholder = key.match(/^(?:\{\{([A-Za-z0-9_.-]{1,96})\}\}|([A-Za-z0-9_.-]{1,96}))$/)?.slice(1).find(Boolean);
+            if (!placeholder || staged.has(placeholder)) return false;
+            const aliases = [placeholder, `{{${placeholder}}}`];
+            if (aliases.some(alias => this.staticPlaceholderValues.has(alias)
+                && this.staticPlaceholderValues.get(alias)?.serverId !== serverId)) return false;
+
+            let nodes = 0;
+            const bounded = (item, depth = 0) => {
+                if (++nodes > 1024 || depth > 12) return false;
+                if (item === null || typeof item === 'boolean'
+                    || (typeof item === 'number' && Number.isFinite(item))) return true;
+                if (typeof item === 'string') return Buffer.byteLength(item) <= 16 * 1024;
+                return item && typeof item === 'object' && Object.entries(item).every(([name, child]) =>
+                    Buffer.byteLength(name) <= 128 && bounded(child, depth + 1));
+            };
+            if (typeof value !== 'string'
+                && (!value || typeof value !== 'object' || Array.isArray(value) || value.vcp_dynamic_fold !== true)) return false;
+            if (!bounded(value) || Buffer.byteLength(JSON.stringify(value)) > 16 * 1024) return false;
             // 兼容 JSON 折叠对象与共享文本折叠协议
             let parsedValue = value;
             if (typeof value === 'string') {
@@ -2209,7 +2264,7 @@ class PluginManager extends EventEmitter {
                 if (trimmedValue.startsWith('{')) {
                     try {
                         const jsonObj = JSON.parse(trimmedValue);
-                        if (jsonObj && jsonObj.vcp_dynamic_fold) {
+                        if (jsonObj && jsonObj.vcp_dynamic_fold === true) {
                             parsedValue = jsonObj; // 保持对象形式以供折叠处理
                         }
                     } catch (e) {
@@ -2230,17 +2285,23 @@ class PluginManager extends EventEmitter {
                 }
             }
 
-            // 为分布式占位符添加服务器来源标识
-            this.staticPlaceholderValues.set(placeholder, { value: parsedValue, serverId: serverId });
-
-            if (this.debugMode) {
-                const logVal = typeof parsedValue === 'object' ? JSON.stringify(parsedValue) : parsedValue;
-                console.log(`[PluginManager] Updated distributed placeholder ${placeholder} from ${serverName}: ${logVal.substring(0, 100)}${logVal.length > 100 ? '...' : ''}`);
-            }
+            nodes = 0;
+            if (!bounded(parsedValue) || Buffer.byteLength(JSON.stringify(parsedValue)) > 16 * 1024) return false;
+            // 保留已存在的同节点键形态；新值统一存为无括号键。
+            const storedKey = aliases.find(alias => owned.has(alias)) || placeholder;
+            staged.set(placeholder, { storedKey, value: parsedValue });
         }
 
-        // 强制日志记录分布式静态占位符更新
-        console.log(`[PluginManager] Updated ${Object.keys(placeholders).length} static placeholders from distributed server ${serverName}.`);
+        const additions = [...staged.values()].filter(item => !owned.has(item.storedKey)).length;
+        if (owned.size + additions > 64 || distributedCount + additions > 512) return false;
+
+        for (const { storedKey, value } of staged.values()) {
+            this.staticPlaceholderValues.set(storedKey, { value, serverId });
+        }
+        if (this.debugMode) {
+            console.log(`[PluginManager] Updated ${staged.size} distributed static placeholders (${serverId}).`);
+        }
+        return true;
     }
 
     // 新增：清理分布式静态占位符
