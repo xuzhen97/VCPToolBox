@@ -26,6 +26,7 @@ try {
 const browserRuntimeManager = require('../../modules/browserRuntimeManager.js');
 const { extractHtml, preparePage, extractPage } = require('./pageExtraction.js');
 const { BrowserPool } = require('./browserPool.js');
+const { decompressHttpBuffer, decodeTextBuffer, assertReadableText } = require('./httpResponseDecoder.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const requestScope = new AsyncLocalStorage();
 let pagePool = new BrowserPool();
@@ -55,8 +56,26 @@ let URLFETCH_MANAGED_CHROME_HIGH_RISK_ONLY, URLFETCH_HIGH_RISK_DOMAINS;
 let URLFETCH_DIRECT_PROXY_URL, URLFETCH_DIRECT_PROXY_BYPASS;
 // 按协议缓存的代理 Agent；configure() 每次重置，避免配置热更新后沿用旧出口。
 const directAgentCache = new Map();
+
+function mergeEnvWithoutEmptyGlobalShadow(baseEnv, overrideEnv) {
+    const merged = { ...baseEnv };
+    if (!overrideEnv || typeof overrideEnv !== 'object') return merged;
+    for (const [key, value] of Object.entries(overrideEnv)) {
+        const hasNonEmptyBase =
+            Object.prototype.hasOwnProperty.call(merged, key) &&
+            merged[key] !== undefined &&
+            merged[key] !== null &&
+            String(merged[key]).trim() !== '';
+        if ((value === undefined || value === null || String(value).trim() === '') && hasNonEmptyBase) {
+            continue;
+        }
+        merged[key] = value;
+    }
+    return merged;
+}
+
 function configure(config = {}) {
-    const env = { ...getCurrentUrlFetchCookieEnv(), ...config };
+    const env = mergeEnvWithoutEmptyGlobalShadow(getCurrentUrlFetchCookieEnv(), config);
     PROJECT_BASE_PATH = env.PROJECT_BASE_PATH || process.cwd();
     SERVER_PORT = env.SERVER_PORT || env.PORT;
     IMAGESERVER_IMAGE_KEY = env.IMAGESERVER_IMAGE_KEY;
@@ -369,10 +388,10 @@ function isPdfUrl(url) {
 function getCurrentUrlFetchCookieEnv() {
     try {
         const configPath = path.resolve(__dirname, 'config.env');
-        return {
-            ...process.env,
-            ...dotenv.parse(fsSync.readFileSync(configPath, 'utf8'))
-        };
+        return mergeEnvWithoutEmptyGlobalShadow(
+            process.env,
+            dotenv.parse(fsSync.readFileSync(configPath, 'utf8'))
+        );
     } catch (error) {
         if (error.code !== 'ENOENT') {
             console.error(`读取 UrlFetch config.env 失败: ${error.message}`);
@@ -661,6 +680,7 @@ function requestJinaReader(targetUrl, apiKey = null) {
         const jinaUrl = `https://r.jina.ai/${targetUrl}`;
         const headers = {
             'Accept': 'text/markdown, text/plain;q=0.9, */*;q=0.8',
+            'Accept-Encoding': 'gzip, deflate, br',
             'User-Agent': 'VCPToolBox-UrlFetch/0.3'
         };
 
@@ -675,10 +695,26 @@ function requestJinaReader(targetUrl, apiKey = null) {
             res.on('aborted', () => reject(new Error('Jina Reader 响应中断')));
             res.on('data', chunk => chunks.push(chunk));
             res.on('end', () => {
-                const body = Buffer.concat(chunks).toString('utf8');
+                const rawBuffer = Buffer.concat(chunks);
                 const statusCode = res.statusCode || 0;
+                let buffer = rawBuffer;
+                try {
+                    buffer = decompressHttpBuffer(rawBuffer, res.headers['content-encoding'], {
+                        maxBytes: DIRECT_FETCH_MAX_BYTES
+                    }).buffer;
+                } catch (decompressError) {
+                    reject(new Error(`Jina Reader 响应解压失败: ${decompressError.message}`));
+                    return;
+                }
+                const body = decodeTextBuffer(buffer, res.headers['content-type']).text;
 
                 if (statusCode >= 200 && statusCode < 300 && body.trim()) {
+                    try {
+                        assertReadableText(body);
+                    } catch (readabilityError) {
+                        reject(new Error(`Jina Reader 响应异常: ${readabilityError.message}`));
+                        return;
+                    }
                     resolve(body.trim());
                     return;
                 }
@@ -770,6 +806,7 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
             ...(proxyAgent ? { agent: proxyAgent } : {}),
             headers: {
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+                'Accept-Encoding': 'gzip, deflate, br',
                 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
             }
@@ -782,6 +819,10 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
             if ([301, 302, 303, 307, 308].includes(statusCode) && location) {
                 res.resume();
                 const nextUrl = new URL(location, urlObj).toString();
+                if (isHighRiskDomain(nextUrl) && !isPdfUrl(nextUrl)) {
+                    reject(new Error(`直接读取失败: 重定向目标属于高风险域名 (${new URL(nextUrl).hostname})，需回退浏览器`));
+                    return;
+                }
                 requestDirectHttp(nextUrl, redirectCount + 1, enableProxy).then(resolve, reject);
                 return;
             }
@@ -831,7 +872,23 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
             });
 
             res.on('end', () => {
-                const buffer = Buffer.concat(chunks);
+                const rawBuffer = Buffer.concat(chunks);
+                if (!rawBuffer.length) {
+                    reject(new Error('直接读取失败: 响应为空'));
+                    return;
+                }
+
+                const activeLimit = detectedPdf ? PDF_FETCH_MAX_BYTES : DIRECT_FETCH_MAX_BYTES;
+                let buffer;
+                try {
+                    buffer = decompressHttpBuffer(rawBuffer, res.headers['content-encoding'], {
+                        maxBytes: activeLimit
+                    }).buffer;
+                } catch (decompressError) {
+                    reject(new Error(`直接读取失败: ${decompressError.message}`));
+                    return;
+                }
+
                 if (!buffer.length) {
                     reject(new Error('直接读取失败: 响应为空'));
                     return;
@@ -848,8 +905,19 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
                     return;
                 }
 
+                let body = null;
+                if (!responseIsPdf) {
+                    body = decodeTextBuffer(buffer, contentType).text;
+                    try {
+                        assertReadableText(body);
+                    } catch (readabilityError) {
+                        reject(new Error(`直接读取失败: ${readabilityError.message}`));
+                        return;
+                    }
+                }
+
                 resolve({
-                    body: responseIsPdf ? null : buffer.toString('utf8'),
+                    body,
                     buffer,
                     isPdf: responseIsPdf,
                     contentType,
@@ -886,6 +954,8 @@ async function fetchWithDirectHttp(url) {
     if (isPdf) {
         return await extractPdfText(buffer, finalUrl);
     }
+
+    assertReadableText(body);
 
     if (contentType.includes('text/plain') || !/<html[\s>]/i.test(body)) {
         const text = body.trim();
@@ -1588,7 +1658,13 @@ async function shutdown() {
     await pagePool.shutdown();
 }
 
-module.exports = { initialize, processToolCall, shutdown, _poolStats: () => pagePool.stats() };
+module.exports = {
+    initialize,
+    processToolCall,
+    shutdown,
+    _poolStats: () => pagePool.stats(),
+    _directHttp: { requestDirectHttp, fetchWithDirectHttp }
+};
 
 if (require.main === module) {
     (async () => {
