@@ -16,6 +16,7 @@ const http = require('http');
 const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
 const { withStreamUsage } = require('./streamUsageOption.js');
+const { normalizeChatOptions } = require('./geminiContextImages.js');
 
 // 多模态配置真相源（JSON 优先 + 热更新），用于在请求时动态拉取 MultiModalForceTranslateModels
 let multiModalConfigStore = null;
@@ -453,7 +454,19 @@ async function fetchWithRetry(
     Number.isFinite(Number(retries)) && Number(retries) > 0 ? Math.floor(Number(retries)) : 1,
     Array.isArray(modelFallbackCandidates) ? modelFallbackCandidates.length : 0
   );
+  let previousModel;
+  let attemptOptions;
   for (let i = 0; i < maxAttempts; i++) {
+    const model = modelFallbackCandidates?.[Math.min(i, modelFallbackCandidates.length - 1)];
+    if (!attemptOptions || model !== previousModel) {
+      options.signal?.throwIfAborted();
+      // Always branch from the original context when switching fallback models.
+      // Preparation errors are local: do not retry them as network failures.
+      attemptOptions = await normalizeChatOptions(
+        applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode), model
+      );
+      previousModel = model;
+    }
     // 为每次尝试创建独立的中止控制器，用于超时保护
     const attemptController = new AbortController();
     let didTimeout = false;
@@ -482,7 +495,6 @@ async function fetchWithRetry(
     };
 
     try {
-      const attemptOptions = applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode);
       attempt = timelineTrace?.nextAttempt();
       timelineTrace?.emit('upstream_fetch_started', { attempt });
       // 断点压缩：存档要复用实际发出的模型和请求体（见 vcpLoop/breakpointCompaction.js）。
@@ -505,7 +517,15 @@ async function fetchWithRetry(
         timelineTrace.emit('upstream_headers_received', { attempt, status: response.status });
       }
 
-      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429;
+      // 402 Payment Required：上游余额耗尽（如 MiniMax 的 insufficient balance 1008、
+      // 部分渠道的 quota exceeded）。这类失败换一张候选就能绕过，不进重试码会让默认模型
+      // 余额用光后整条链路直接硬失败。
+      // 但与 400 拒图同理：直连单模型时没有备胎，重试只会得到同样的 402，
+      // 所以要求确实存在可切换的候选，避免无谓重试与错误反馈被拖慢。
+      const balanceExhaustedWithFallback = response.status === 402
+        && Array.isArray(modelFallbackCandidates)
+        && modelFallbackCandidates.length > 1;
+      let shouldRetryStatus = response.status === 500 || response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429 || balanceExhaustedWithFallback;
       let retryMessage = response.statusText;
 
       // Gemini / NewAPI 偶发特殊空回：上游可能以 401 返回包含 token 的错误文本
@@ -1548,6 +1568,12 @@ class ChatCompletionHandler {
         abortController,
         originalBody,
         clientIp,
+        sourceServerName: (() => {
+          const rawHeader = req.headers?.['x-vcp-source-server-name'];
+          const rawVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+          if (!rawVal) return null;
+          try { return decodeURIComponent(String(rawVal).trim()) || null; } catch { return String(rawVal).trim() || null; }
+        })(),
         forceShowVCP,
         _refreshRagBlocksIfNeeded,
         fetchWithRetry: fetchUpstreamWithUsage,
