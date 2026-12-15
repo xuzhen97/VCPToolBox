@@ -71,6 +71,15 @@ const waitingControlClients = new Map(); // 新增：存储等待页面更新的
 const VCP_ASYNC_RESULTS_DIR = path.join(__dirname, 'VCPAsyncResults');
 const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || 'Asia/Shanghai';
 
+function normalizeNodeMetadata(value) {
+    if (!value || typeof value !== 'object' || typeof value.appVersion !== 'string' ||
+        !/^[a-zA-Z0-9._+-]{1,128}$/.test(value.appVersion)) return null;
+    const appMode = value.appMode === 'development' || value.appMode === 'release'
+        ? value.appMode
+        : undefined;
+    return { appVersion: value.appVersion, ...(appMode ? { appMode } : {}) };
+}
+
 function formatDateTimeForConfiguredTimezone(date = new Date()) {
     try {
         const parts = new Intl.DateTimeFormat('zh-CN', {
@@ -405,7 +414,8 @@ function initialize(httpServer, config) {
                 message: 'WebSocket connection successful for DistributedServer.',
                 data: {
                     serverId: ws.serverId,
-                    clientId: ws.clientId
+                    clientId: ws.clientId,
+                    capabilities: { nodeCallback: true, aioAgentCallback: true }
                 }
             }));
         }
@@ -831,14 +841,18 @@ async function handleDistributedServerMessage(serverId, message) {
                 if (message.data.serverName) {
                     serverEntry.serverName = message.data.serverName;
                 }
-                pluginManager.registerDistributedTools(serverId, externalTools, serverEntry.serverName || null);
+                const registered = pluginManager.registerDistributedTools(serverId, externalTools, serverEntry.serverName || null);
+                // A registration replaces this connection's entire tool set, including removals.
+                serverEntry.toolManifests = new Map((registered || []).map(tool => [tool.name, tool]));
                 serverEntry.tools = externalTools.map(t => t.name);
                 serverEntry.capabilities = message.data.capabilities && typeof message.data.capabilities === 'object'
                     ? { ...message.data.capabilities }
                     : {};
+                serverEntry.nodeMetadata = normalizeNodeMetadata(message.data.nodeMetadata);
                 serverEntry.lastSeenAt = formatDateTimeForConfiguredTimezone();
                 distributedServers.set(serverId, serverEntry);
-                writeLog(`Registered ${externalTools.length} external tools from server ${serverId}${serverEntry.serverName ? ` (${serverEntry.serverName})` : ''}.`);
+                const build = serverEntry.nodeMetadata;
+                writeLog(`Registered ${externalTools.length} external tools from server ${serverId}${serverEntry.serverName ? ` (${serverEntry.serverName})` : ''}${build ? ` [${build.appMode || 'unknown'} ${build.appVersion}]` : ''}.`);
             }
             break;
        case 'report_ip':
@@ -1013,9 +1027,15 @@ function rejectPendingToolRequestsForServer(serverId) {
     }
 }
 
-async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeout) {
+async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeout, onDispatch) {
     // 优先从插件 manifest 获取超时设置
-    const plugin = pluginManager.getPlugin(toolName);
+    // Legacy callers pass an ID or name. A chat can pin a specific connection instead.
+    const binding = typeof serverIdOrName === 'object' && serverIdOrName;
+    if (binding) serverIdOrName = binding.serverId;
+    const plugin = binding ? getDistributedToolManifests(serverIdOrName)?.get(toolName) : pluginManager.getPlugin(toolName);
+    if (binding && (!plugin || plugin.agentCallable === false)) {
+        throw new Error(`目标节点已断开或未开放工具 ${toolName}，请重新连接后重试。`);
+    }
     const defaultTimeout = plugin?.communication?.timeout || 180000;
     const effectiveTimeout = timeout ?? defaultTimeout;
 
@@ -1023,7 +1043,7 @@ async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeou
     let server = distributedServers.get(serverIdOrName); // 优先尝试通过 ID 查找
 
     // 如果通过 ID 找不到，则遍历并尝试通过 name 查找
-    if (!server) {
+    if (!server && !binding) {
         for (const [candidateServerId, srv] of distributedServers.entries()) {
             if (srv.serverName === serverIdOrName) {
                 targetServerId = candidateServerId;
@@ -1038,6 +1058,12 @@ async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeou
     }
 
     const requestId = generateClientId();
+    const target = {
+        serverId: targetServerId,
+        serverName: typeof server.serverName === 'string' ? server.serverName.slice(0, 256) : null,
+        requestId,
+        ...server.nodeMetadata
+    };
     const payload = {
         type: 'execute_tool',
         data: {
@@ -1046,6 +1072,10 @@ async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeou
             toolArgs
         }
     };
+    if (binding?.callbackToken) {
+        if (server.capabilities?.nodeCallback === true) payload.data.callbackToken = binding.callbackToken;
+        else if (server.capabilities?.aioAgentCallback === true) payload.data.aioCallbackToken = binding.callbackToken;
+    }
 
     return new Promise((resolve, reject) => {
         const pending = {
@@ -1067,12 +1097,14 @@ async function executeDistributedTool(serverIdOrName, toolName, toolArgs, timeou
 
         try {
             server.ws.send(JSON.stringify(payload));
-            writeLog(`Sent tool execution request ${requestId} for ${toolName} to server ${serverIdOrName}.`);
         } catch (error) {
             clearTimeout(pending.timeout);
             pendingToolRequests.delete(requestId);
             reject(error);
+            return;
         }
+        onDispatch?.(target);
+        writeLog(`Sent tool execution request ${requestId} for ${toolName} to server ${target.serverId}.`);
     });
 }
 
@@ -1158,6 +1190,11 @@ function findServersByConnectionIp(ip) {
         }
     }
     return list.reverse();
+}
+
+function getDistributedToolManifests(serverId) {
+    const server = distributedServers.get(serverId);
+    return server?.ws.readyState === WebSocket.OPEN ? server.toolManifests : undefined;
 }
 
 function getDistributedServerSnapshot() {
@@ -1247,6 +1284,7 @@ module.exports = {
     findServersByReportedIp,
     findServersByConnectionIp,
     getDistributedServerSnapshot,
+    getDistributedToolManifests,
     formatDistributedServerListForPrompt,
     shutdown,
     // 暴露给 PluginManager,在审核响应到达时清除对应缓存

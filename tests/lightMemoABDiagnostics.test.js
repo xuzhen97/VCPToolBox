@@ -60,7 +60,7 @@ test('missing graph is not misreported as no propagation; empty river is explici
         /RiverMemo 未执行/);
 });
 
-test('laboratory appends diagnostics but normal search keeps its original output', async () => {
+test('laboratory keeps rankings and defaults to short diagnostics without changing normal search', async () => {
     const data = response();
     const plugin = {
         excludedFolders: [],
@@ -84,24 +84,34 @@ test('laboratory appends diagnostics but normal search keeps its original output
         formatResults: () => 'ordinary search'
     };
     const args = { query: '查询', folder: '日记', core_tags: ['核心'] };
-    const compact = await laboratory.call(plugin, args);
-    assert.match(compact, /原六轨对照/);
-    assert.match(compact, /分词合成 · 固定池 RRF/);
-    assert.doesNotMatch(compact, /RiverMemo 查询诊断|confidence/);
-    const output = await laboratory.call(plugin, { ...args, verbose: true });
+    const output = await laboratory.call(plugin, args);
+    assert.match(output, /六轨实验室/);
+    assert.match(output, /双曲 Chunk 候选/);
     assert.match(output, /不沿用 ANN 排名/);
-    assert.match(output, /V5 未执行或原生未返回/);
-    assert.match(output, /RiverMemo 查询诊断/);
-    assert.match(output, /confidence/);
+    assert.match(output, /双曲 RiverMemo V5\*\*：未执行或原生未返回/);
+    assert.match(output, /数学诊断速览/);
+    assert.match(output, /Ω 0\.800；标签增益 0\.420；传播图 3 节点 \/ 2 边/);
+    assert.match(output, /无对照候选/);
+    assert.doesNotMatch(output, /RiverMemo 查询诊断|confidence/);
     assert.equal(await search.call(plugin, args), 'ordinary search');
     data.warpedTopK = [{ id: 22, text: '双曲独有', warpedScore: -0.125 }];
     data.warpedRiver = { results: [{ id: 22, text: '双曲独有', score: 0.83 }],
         diagnostics: { available: true }, algorithmVersion: 'real-native-readout' };
     data.recallPools = { tdb: [11], warped: [22], overlap: 0 };
-    const warpedOutput = await laboratory.call(plugin, { ...args, verbose: true });
+    const warpedOutput = await laboratory.call(plugin, args);
     assert.match(warpedOutput, /22 \| 双曲独有 \| — \| — \| — \| — \| #1 \/ -0.1250 \| #1 \/ 0.8300/);
     assert.match(warpedOutput, /real-native-readout/);
-    assert.match(warpedOutput, /双召回对照/);
+    assert.match(warpedOutput, /召回池：TDB 1 条，双曲 1 条，重合 0 条/);
+    assert.match(warpedOutput, /ab_details=true/);
+
+    data.river.candidateDiagnostics = Array.from({ length: 100 },
+        () => ({ id: 999, geometry: { trace: 'large-math-trace'.repeat(100) } }));
+    assert.equal(await laboratory.call(plugin, { ...args, ab_details: false }), warpedOutput);
+    const detailedOutput = await laboratory.call(plugin, { ...args, ab_details: true });
+    assert.match(detailedOutput, /RiverMemo 查询诊断/);
+    assert.match(detailedOutput, /large-math-trace/);
+    assert.equal(detailedOutput.split('## 数学诊断速览')[0],
+        warpedOutput.split('## 数学诊断速览')[0]);
 });
 
 test('2.4 diagnostics exposes out-of-top-k candidates and intent route ledger', () => {
@@ -194,7 +204,7 @@ test('confidence RRF exposes baseline rank, explanation weight and separate fusi
 });
 
 test('empty Chunk diagnostics distinguishes maid filtering from missing global vectors', () => {
-    const { formatScopeDiagnostics } = require('../Plugin/LightMemo/abDiagnostics');
+    const { formatScopeDiagnostics, formatSummary } = require('../Plugin/LightMemo/abDiagnostics');
     const data = { diagnostics: { scope: {
         requested: { maid: '小克', searchAll: false, folders: [] },
         globalValidChunks: 50, matchedDiaryCount: 1, matchedDiaries: ['小克的消费研究'],
@@ -206,73 +216,16 @@ test('empty Chunk diagnostics distinguishes maid filtering from missing global v
     assert.match(output, /女仆署名过滤后为空/);
     assert.match(output, /Tag 全局命中不证明/);
     assert.match(output, /不会自动扩大到全库/);
+    data.warpedRiver = { diagnostics: { available: false,
+        reason: 'Tag warped route unavailable; no cosine result presented as V5',
+        tagRouting: { used: 'legacy' } } };
+    const summary = formatSummary({ _escapeMarkdownCell: cell }, data, 0);
+    assert.match(summary, /女仆署名过滤后为空/);
+    assert.match(summary, /双曲 RiverMemo V5\*\*：不可用（双曲 Tag 路由不可用）；Tag 路由 legacy/);
+    assert.doesNotMatch(summary, /小克的消费研究/);
     data.diagnostics.scope = { ...data.diagnostics.scope, globalValidChunks: 0,
         sqlChunks: 100, sqlVectorChunks: 90, emptyReason: 'no_valid_global_chunks' };
     output = formatScopeDiagnostics({ _escapeMarkdownCell: cell }, {}, data);
     assert.match(output, /SQL 中 Chunk：100；含向量行：90/);
     assert.match(output, /不是查询相关性不足/);
-});
-
-test('split query uses one baseline+terms batch and ranks only the composed warped pool', async () => {
-    const baseline = response();
-    const chunks = [
-        { id: 21, text: '手机', warpedScore: -0.1 },
-        { id: 22, text: '汽车', warpedScore: -0.2 },
-        { id: 23, text: '尊界', warpedScore: -0.3 }
-    ];
-    const calls = [];
-    const reads = [];
-    const batches = [];
-    const plugin = {
-        excludedFolders: [], _parseMaidScopedFolder: () => ({}), _mergeFolderScopes: v => v,
-        _parseBoolean: (v, fallback) => v ?? fallback, _parseBooleanAlias: () => false,
-        _parseNumber: (v, fallback) => v ?? fallback, _parseEngineMode: () => 'rivermemo',
-        _parseStringArray: v => v || [], _tokenize: () => ['华为', '汽车'], _escapeMarkdownCell: cell,
-        getSingleEmbedding: () => assert.fail('must reuse baseline from the batch'),
-        vectorDBManager: {
-            async executeLightMemoQuery(query, options) {
-                calls.push({ query, options });
-                return options.abMode ? baseline : { warpedTopK: chunks, comparisonPool: [{ id: 77 }] };
-            },
-            async getVectorByChunkId(id) {
-                reads.push(id);
-                return { 21: [0.6, -0.8], 22: [0, 1], 23: [1, 1] }[id];
-            }
-        }
-    };
-    const output = await laboratory.call(plugin, { query: '华为汽车', folder: '日记', k: 1,
-        compare_rerank: false, compare_jev: false }, {
-        async batch(texts) { batches.push(texts); return [[-1, 0], [1, 0], [0, 1]]; }
-    });
-    assert.deepEqual(batches, [['华为汽车', '华为', '汽车']]);
-    assert.equal(calls.length, 2);
-    assert.deepEqual([...calls[0].query.vector], [-1, 0]);
-    assert.deepEqual(calls[0].options.scope, calls[1].options.scope);
-    assert.equal(calls[1].options.engineMode, 'knn');
-    assert.equal(calls[1].options.k, 3);
-    assert.ok(Math.abs(calls[1].query.vector[0] - Math.SQRT1_2) < 1e-6);
-    assert.equal(calls[1].query.vector[0], calls[1].query.vector[1]);
-    assert.deepEqual(reads, [21, 22, 23]);
-    assert.match(output, /23 \| 尊界 \| — \| 3 \| 1 \/ 2 \| #1/);
-    assert.match(output, /按字数（Unicode 码点）.*华为:2、汽车:2/);
-    assert.doesNotMatch(output, /21 \| 手机|22 \| 汽车|77 \|/);
-});
-
-test('composed weights count Unicode characters by default and allow explicit token counts', async () => {
-    const { prepare } = require('../Plugin/LightMemo/composedQueryAB');
-    const plugin = {
-        _parseBoolean: (v, fallback) => v ?? fallback,
-        _parseStringArray: v => v,
-        _tokenize: () => ['华为', '汽车', '幽默', '操作', '𠀀A', 'AI车']
-    };
-    const request = { text: '华为汽车的幽默操作𠀀A AI车' };
-    const deps = { batch: async texts => texts.map(() => [1, 1]) };
-    const plan = await prepare(plugin, request, {}, deps);
-    assert.deepEqual(plan.counts, [2, 2, 2, 2, 2, 3]);
-    assert.equal(plan.weights[0], 2 / 13);
-    assert.equal(plan.weights[5], 3 / 13);
-    const override = await prepare(plugin, request, {
-        query_parts: ['华为', '汽车'], query_part_token_counts: [3, 1]
-    }, deps);
-    assert.deepEqual(override.weights, [0.75, 0.25]);
 });

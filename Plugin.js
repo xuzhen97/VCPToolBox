@@ -15,10 +15,33 @@ const jevToolReview = require('./modules/jevToolReview');
 const { hasFoldMarkers, buildDynamicFoldObject } = require('./modules/foldProtocol');
 const { sanitizeToolResult } = require('./modules/toolResultPrivacyGuard');
 const toolCallRecordStore = require('./modules/toolCallRecordStore');
+const { assertToolArgsWithinLimit } = require('./modules/payloadLimits');
 const { referencesVault } = require('./modules/protectedToolArgs');
 const trust = require('./modules/trustRuntime');
 const { issueCallbackToken } = require('./modules/pluginCallbackCredential');
 const CORE_API_CONFIG_CONSUMERS = new Set(['AgentAssistant', 'AgentDream', 'CapturePreprocessor', 'OneRing', 'VCPBridgeServer', 'VCPTimeLine']);
+
+function addTrustedStdioUpstream(plugin, env) {
+    if (plugin.pluginType !== 'synchronous' || plugin.communication?.protocol !== 'stdio') return;
+    const schema = plugin.configSchema;
+    if (!schema || !['API_URL', 'API_Key'].every(key => Object.hasOwn(schema, key))) return;
+
+    // A manifest can request the fields but cannot grant itself access.
+    const allowed = (process.env.VCP_SYNC_UPSTREAM_PLUGINS || '').split(',').map(name => name.trim());
+    if (!plugin.name || !plugin.basePath || path.basename(plugin.basePath) !== plugin.name || !allowed.includes(plugin.name)) return;
+
+    // Treat URL and key as a pair, including case variants on Windows.
+    if (Object.entries(env).some(([key, value]) =>
+        /^(?:API_URL|API_KEY)$/i.test(key) && typeof value === 'string' && value.trim())) return;
+
+    const { apiUrl, apiKey } = trust.upstream();
+    if (!apiUrl || !apiKey) return;
+    for (const key of Object.keys(env)) {
+        if (/^(?:API_URL|API_KEY)$/i.test(key)) delete env[key];
+    }
+    env.API_URL = apiUrl;
+    env.API_Key = apiKey;
+}
 const { ToolLifecycleVcpInfo } = require('./modules/toolLifecycleVcpInfo');
 const {
     createDefaultDependencyBridgeRegistry,
@@ -1141,6 +1164,7 @@ class PluginManager extends EventEmitter {
         let overallLog = ['[PluginManager] Building individual VCP descriptions:'];
 
         for (const plugin of this.plugins.values()) {
+            if (plugin.agentCallable === false) continue;
             if (plugin.capabilities && plugin.capabilities.invocationCommands && plugin.capabilities.invocationCommands.length > 0) {
                 let pluginSpecificDescriptions = [];
                 plugin.capabilities.invocationCommands.forEach(cmd => {
@@ -1398,6 +1422,7 @@ class PluginManager extends EventEmitter {
     }
 
     async processToolCall(toolName, toolArgs, requestIp = null, sourceNode = null, executionOptions = {}) {
+        assertToolArgsWithinLimit(toolArgs);
         if (referencesVault(toolArgs) || trust.shellInputReferencesVaultDirectory(toolName, toolArgs)) {
             throw new Error('Tool arguments reference a protected resource.');
         }
@@ -1411,9 +1436,15 @@ class PluginManager extends EventEmitter {
         const pluginSpecificArgs = { ...toolArgs };
         let plugin = this.plugins.get(toolName);
 
-        if (this.distributedRouter && typeof this.distributedRouter.prepareToolCall === 'function') {
+        // A bound chat selects its manifest before approval.
+        const target = effectiveExecutionOptions.pinnedServerId;
+        if (target === 'local') {
+            if (plugin?.isDistributed) plugin = null;
+        } else if (target) {
+            plugin = this.webSocketServer.getDistributedToolManifests(target)?.get(toolName);
+        } else if (this.distributedRouter && typeof this.distributedRouter.prepareToolCall === 'function') {
             try {
-                const prepared = this.distributedRouter.prepareToolCall({
+                const prepared = !effectiveExecutionOptions.fromToolBridge && this.distributedRouter.prepareToolCall({
                     toolName,
                     toolArgs: pluginSpecificArgs,
                     requestIp,
@@ -1439,13 +1470,22 @@ class PluginManager extends EventEmitter {
         }
 
         if (!plugin) {
-            const notFoundError = new Error(`[PluginManager] Plugin "${effectiveToolName}" not found for tool call.`);
+            const notFoundError = new Error(target
+                ? `目标节点已断开或未开放工具 ${effectiveToolName}，请重新连接后重试。`
+                : `[PluginManager] Plugin "${effectiveToolName}" not found for tool call.`);
             toolCallRecordStore.finishRecord(managedToolCallRecord, {
                 success: false,
                 result: { plugin_execution_error: notFoundError.message },
                 error: notFoundError
             });
             throw notFoundError;
+        }
+
+        // 路由可能改选分布式实例；定时任务执行时清单也可能已更新。
+        if (plugin.agentCallable === false && (sourceNode === 'post' || sourceNode === 'scheduler')) {
+            const error = new Error(`插件 "${effectiveToolName}" 未开放模型调用`);
+            toolCallRecordStore.finishRecord(managedToolCallRecord, { success: false, error });
+            throw error;
         }
 
         const maidNameFromArgs = toolArgs && toolArgs.maid ? toolArgs.maid : null;
@@ -1613,6 +1653,9 @@ class PluginManager extends EventEmitter {
                     sourceNode,
                     executionOptions: effectiveExecutionOptions,
                     distributedRouter: this.distributedRouter,
+                    onDistributedDispatch: target => toolCallRecordStore.recordDistributedTarget(
+                        managedToolCallRecord || executionOptions?.toolCallRecordHandle, target
+                    ),
                     webSocketServer: this.webSocketServer,
                     debugMode: this.debugMode,
                     debugLog: (...args) => {
@@ -1867,6 +1910,7 @@ class PluginManager extends EventEmitter {
         // Force Python stdio encoding to UTF-8
         additionalEnv.PYTHONIOENCODING = 'utf-8';
         const finalEnv = { ...envForProcess, ...additionalEnv };
+        addTrustedStdioUpstream(plugin, finalEnv);
 
         if (this.debugMode && plugin.pluginType === 'asynchronous') {
             console.log(`[PluginManager executePlugin] Prepared environment for async plugin ${pluginName}.`);
@@ -2289,6 +2333,7 @@ class PluginManager extends EventEmitter {
         this.buildVCPDescription();
         this._scheduleJevRegistryRebuild('distributed_register');
         this.emit('tools_changed', { reason: 'distributed_register', serverId });
+        return acceptedTools;
     }
 
     recordDistributedServerIpReport(serverId, ipData = {}) {
@@ -2491,7 +2536,8 @@ class PluginManager extends EventEmitter {
             communicationProtocol: manifest.communication?.protocol || null,
             commandCount: commands.length,
             commands: commands.map(cmd => cmd.identifier),
-            placeholder: commands.length > 0 ? `{{${placeholderKey}}}` : null,
+            agentCallable: manifest.agentCallable !== false,
+            placeholder: commands.length > 0 && manifest.agentCallable !== false ? `{{${placeholderKey}}}` : null,
             basePath: manifest.basePath || null,
             manifestFile: extra.manifestFile || (enabled ? manifestFileName : `${manifestFileName}.block`),
             folderName: extra.folderName || null
@@ -2886,6 +2932,7 @@ class PluginManager extends EventEmitter {
                 description: freshManifest.description || '',
                 version: freshManifest.version,
                 author: freshManifest.author,
+                agentCallable: freshManifest.agentCallable,
                 capabilities: mergedCapabilities,
                 // jev 声明是纯提示词素材，不影响运行实例，可随元数据热更新。
                 jev: freshManifest.jev
