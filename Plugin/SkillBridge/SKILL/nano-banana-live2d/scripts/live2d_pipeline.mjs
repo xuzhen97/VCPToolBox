@@ -820,8 +820,8 @@ function keyBackground(img, color, tol = 26, soft = 22) {
       const excess = g - maxRB;
       if (excess > 55) {
         data[i + 3] = 0;
-      } else if (excess > 18) {
-        const keep = Math.max(0, Math.min(1, 1 - (excess - 18) / 37));
+      } else if (excess > 10) {
+        const keep = Math.max(0, Math.min(1, 1 - (excess - 10) / 45));
         data[i + 3] = Math.round(data[i + 3] * keep);
         data[i + 1] = maxRB;
       } else if (excess > 0) {

@@ -278,7 +278,7 @@
           const side = eyeOf(x);
           if (role === 'iris') {
             const e = box['eye' + side];
-            const gx = e ? P.ebx * e.w * 0.2 : 0, gy = e ? -P.eby * e.h * 0.22 : 0;
+            const gx = e ? P.ebx * e.w * 0.1 : 0, gy = e ? -P.eby * e.h * 0.12 : 0;
             if (eyeWhitePart) {
               const c = eyeWhitePart.crop;
               MU[2 * k] = (x - c.x) / c.w; MU[2 * k + 1] = (y - c.y) / c.h;
