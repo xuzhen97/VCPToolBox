@@ -850,12 +850,12 @@ function keyBackground(img, color, tol = 26, soft = 22) {
         if (pureExcess > 55) {
           data[i + 3] = 0;
         } else if (pureExcess > 10) {
-          const keep = Math.max(0, Math.min(1, 1 - (pureExcess - 10) / 45));
+          const keep = Math.max(0, Math.min(1, 1 - (pureExcess - 10) / 22));
           data[i + 3] = Math.round(data[i + 3] * keep);
           data[i + 1] = Math.round(avgRB);
         } else if (spill > 18 && g >= r - 12 && r > b + 20) {
           // Warm pink/skin edges blended with #00FF00 turn yellow-green (high R, high G, low B).
-          const keep = Math.max(0, Math.min(1, 1 - (spill - 18) / 45));
+          const keep = Math.max(0, Math.min(1, 1 - (spill - 18) / 22));
           data[i + 3] = Math.round(data[i + 3] * keep);
           data[i + 1] = Math.round(avgRB);
         } else if (pureExcess > 0) {
