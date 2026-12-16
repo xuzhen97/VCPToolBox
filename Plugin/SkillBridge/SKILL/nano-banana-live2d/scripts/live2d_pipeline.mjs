@@ -810,6 +810,25 @@ function keyBackground(img, color, tol = 26, soft = 22) {
     if (x > 0) stack.push(p - 1); if (x < width - 1) stack.push(p + 1);
     if (y > 0) stack.push(p - width); if (y < height - 1) stack.push(p + width);
   }
+  // If chroma-key green background, also clear enclosed green holes and despill green edges.
+  const isGreenScreen = color[1] > 180 && color[1] > color[0] + 60 && color[1] > color[2] + 60;
+  if (isGreenScreen) {
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] === 0) continue;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      const maxRB = Math.max(r, b);
+      const excess = g - maxRB;
+      if (excess > 55) {
+        data[i + 3] = 0;
+      } else if (excess > 18) {
+        const keep = Math.max(0, Math.min(1, 1 - (excess - 18) / 37));
+        data[i + 3] = Math.round(data[i + 3] * keep);
+        data[i + 1] = maxRB;
+      } else if (excess > 0) {
+        data[i + 1] = maxRB;
+      }
+    }
+  }
 }
 function despeck(img, minA = 10) {
   const { data } = img;
