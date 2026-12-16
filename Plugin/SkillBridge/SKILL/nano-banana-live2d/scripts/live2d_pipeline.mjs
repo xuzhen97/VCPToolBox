@@ -747,7 +747,7 @@ async function cmdLayers(v) {
     }
     return;
   }
-  if (queue.length) evolinkKey();
+  if (queue.length && !resolveOpenAICompatConfig()) evolinkKey();
   console.log(`layers: ${queue.length} to generate (${plan.layers.length - queue.length} already present), budget $${budget}`);
   const conc = Math.max(1, Number(v.concurrency || 4));
   const results = [];
