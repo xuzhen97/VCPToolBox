@@ -844,14 +844,21 @@ function keyBackground(img, color, tol = 26, soft = 22) {
       const r = data[i], g = data[i + 1], b = data[i + 2];
       if (isGreenScreen) {
         const maxRB = Math.max(r, b);
-        const excess = g - maxRB;
-        if (excess > 55) {
+        const avgRB = (r + b) * 0.5;
+        const pureExcess = g - maxRB;
+        const spill = g - avgRB;
+        if (pureExcess > 55) {
           data[i + 3] = 0;
-        } else if (excess > 10) {
-          const keep = Math.max(0, Math.min(1, 1 - (excess - 10) / 45));
+        } else if (pureExcess > 10) {
+          const keep = Math.max(0, Math.min(1, 1 - (pureExcess - 10) / 45));
           data[i + 3] = Math.round(data[i + 3] * keep);
-          data[i + 1] = maxRB;
-        } else if (excess > 0) {
+          data[i + 1] = Math.round(avgRB);
+        } else if (spill > 18 && g >= r - 12 && r > b + 20) {
+          // Warm pink/skin edges blended with #00FF00 turn yellow-green (high R, high G, low B).
+          const keep = Math.max(0, Math.min(1, 1 - (spill - 18) / 45));
+          data[i + 3] = Math.round(data[i + 3] * keep);
+          data[i + 1] = Math.round(avgRB);
+        } else if (pureExcess > 0) {
           data[i + 1] = maxRB;
         }
       } else {
