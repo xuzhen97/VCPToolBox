@@ -40,7 +40,11 @@ checklist on the right, an FPS badge. This is the default layout; `build --ui cl
 ## VCPToolBox 适配说明（免 EvoLink Key 方案）
 
 本技能已适配 VCPToolBox 的 OpenAI 兼容图像通道：
-- 若未设置 `EVOLINK_API_KEY`，`scripts/live2d_pipeline.mjs` 会自动读取 `Plugin/NanoBananaGen2/config.env` 中的 `API_URL`、`API_KEY` 与 `NANO_BANANA_MODEL`（或环境变量 `VCP_API_URL` / `VCP_API_KEY` / `LIVE2D_IMAGE_MODEL`），直接通过 `/v1/chat/completions` 调用 `gemini-nano-banana-3`，并自动以 `#00FF00` 纯绿幕替代透明底提示以配合 `clean` 步骤抠图。
+- 若未设置 `EVOLINK_API_KEY`，`scripts/live2d_pipeline.mjs` 会自动读取 `Plugin/NanoBananaGen2/config.env` 中的 `API_URL`、`API_KEY` 与 `NANO_BANANA_MODEL`（或环境变量 `VCP_API_URL` / `VCP_API_KEY` / `LIVE2D_IMAGE_MODEL`），直接通过 `/v1/chat/completions` 调用 `gemini-nano-banana-3`。
+- **自适应抠图幕布**：生成透明图层时会自动采样参考图主色调——若角色偏绿自动切 `#FF00FF` 品红幕，否则用 `#00FF00` 绿幕，并在 `clean` 阶段自动清理封闭空洞并执行去溢色（Despill）。也可通过 `LIVE2D_CHROMA_KEY=green|magenta` 手动强制。
+- **质量避坑约定**：
+  1. 若角色有发冠、头饰、发夹、兽耳等显著饰品，**必须**在 `profile.json` 的 `layerNotes.front_hair` 中明确要求保留，或拆入 `extras`（`role: "accessory_head"`, `z: "above_front_hair"`），防止拆层时丢失。
+  2. 半身立绘（头宽占比 < 30%）建议在 `profile.json` 中设置 `"tuning": { "headTurn": 0.55, "hairSwing": 0.85, "breath": 0.8 }`，避免 2.5D 转头时五官偏移过猛。
 - 运行前只需确保 `<skill-root>/scripts/` 下已安装 `sharp`（`npm install sharp`）。若需原版 EvoLink 通道，设置 `EVOLINK_API_KEY` 即可自动切换。
 
 ## Connect EvoLink before generating

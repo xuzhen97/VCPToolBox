@@ -366,16 +366,41 @@ export async function generateImage(prompt, outPath, refPaths = [], opts = {}) {
   return { outPath, seconds, usd: task.usage?.cost?.usd ?? null, width: meta.width, height: meta.height, channels: meta.channels };
 }
 
+async function pickChromaKey(refPaths) {
+  const override = (process.env.LIVE2D_CHROMA_KEY || '').trim().toLowerCase();
+  if (override === 'magenta') return { name: 'magenta', desc: 'chroma-key pure magenta (#FF00FF)' };
+  if (override === 'green') return { name: 'green', desc: 'chroma-key bright green (#00FF00)' };
+  if (refPaths && refPaths.length > 0 && fs.existsSync(refPaths[0])) {
+    try {
+      const { data } = await sharp(refPaths[0]).resize(64, 64, { fit: 'inside' }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      let greenPx = 0, magentaPx = 0, total = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 128) continue;
+        total++;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (g > Math.max(r, b) + 25) greenPx++;
+        if (Math.min(r, b) > g + 25) magentaPx++;
+      }
+      if (total > 0 && greenPx / total > 0.08 && greenPx > magentaPx) {
+        return { name: 'magenta', desc: 'chroma-key pure magenta (#FF00FF)' };
+      }
+    } catch { /* fallback to green */ }
+  }
+  return { name: 'green', desc: 'chroma-key bright green (#00FF00)' };
+}
+
 async function generateImageViaOpenAI(prompt, outPath, refPaths, opts) {
   const { apiUrl, apiKey, model, ratio, quality, background, ledger, tag } = opts;
   let effectivePrompt = prompt;
   if (background === 'transparent') {
+    const chroma = await pickChromaKey(refPaths);
+    const bgSentence = `Output on a 100% flat uniform solid ${chroma.desc} background with ZERO shadows, ZERO gradients, and ZERO checkerboard so background keying cleanly isolates the part.`;
     effectivePrompt = effectivePrompt.replace(
       /Output a true transparent background \(alpha 0 everywhere outside the requested part\); no checkerboard, no white, no grey, no green screen\./g,
-      'Output on a 100% flat uniform solid chroma-key bright green (#00FF00) background with ZERO shadows, ZERO gradients, and ZERO checkerboard so background keying cleanly isolates the part.'
+      bgSentence
     );
     if (effectivePrompt === prompt) {
-      effectivePrompt += '\nOutput on a 100% flat uniform solid chroma-key bright green (#00FF00) background with ZERO shadows, ZERO gradients, and ZERO checkerboard.';
+      effectivePrompt += `\n${bgSentence}`;
     }
   }
 
@@ -810,22 +835,40 @@ function keyBackground(img, color, tol = 26, soft = 22) {
     if (x > 0) stack.push(p - 1); if (x < width - 1) stack.push(p + 1);
     if (y > 0) stack.push(p - width); if (y < height - 1) stack.push(p + width);
   }
-  // If chroma-key green background, also clear enclosed green holes and despill green edges.
+  // If chroma-key green or magenta background, also clear enclosed chroma holes and despill edges.
   const isGreenScreen = color[1] > 180 && color[1] > color[0] + 60 && color[1] > color[2] + 60;
-  if (isGreenScreen) {
+  const isMagentaScreen = color[0] > 180 && color[2] > 180 && Math.min(color[0], color[2]) > color[1] + 60;
+  if (isGreenScreen || isMagentaScreen) {
     for (let i = 0; i < data.length; i += 4) {
       if (data[i + 3] === 0) continue;
       const r = data[i], g = data[i + 1], b = data[i + 2];
-      const maxRB = Math.max(r, b);
-      const excess = g - maxRB;
-      if (excess > 55) {
-        data[i + 3] = 0;
-      } else if (excess > 10) {
-        const keep = Math.max(0, Math.min(1, 1 - (excess - 10) / 45));
-        data[i + 3] = Math.round(data[i + 3] * keep);
-        data[i + 1] = maxRB;
-      } else if (excess > 0) {
-        data[i + 1] = maxRB;
+      if (isGreenScreen) {
+        const maxRB = Math.max(r, b);
+        const excess = g - maxRB;
+        if (excess > 55) {
+          data[i + 3] = 0;
+        } else if (excess > 10) {
+          const keep = Math.max(0, Math.min(1, 1 - (excess - 10) / 45));
+          data[i + 3] = Math.round(data[i + 3] * keep);
+          data[i + 1] = maxRB;
+        } else if (excess > 0) {
+          data[i + 1] = maxRB;
+        }
+      } else {
+        const minRB = Math.min(r, b);
+        const excess = minRB - g;
+        if (excess > 55) {
+          data[i + 3] = 0;
+        } else if (excess > 10) {
+          const keep = Math.max(0, Math.min(1, 1 - (excess - 10) / 45));
+          data[i + 3] = Math.round(data[i + 3] * keep);
+          const avg = Math.round((r + b) / 2);
+          data[i] = Math.min(r, g + Math.max(0, r - avg));
+          data[i + 2] = Math.min(b, g + Math.max(0, b - avg));
+        } else if (excess > 0) {
+          data[i] = Math.min(r, g);
+          data[i + 2] = Math.min(b, g);
+        }
       }
     }
   }

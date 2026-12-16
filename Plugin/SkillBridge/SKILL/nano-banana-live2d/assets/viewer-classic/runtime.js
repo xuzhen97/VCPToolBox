@@ -254,12 +254,12 @@
           const side = eyeOf(x);
           if (role === 'iris') {
             const e = box['eye' + side];
-            const gx = e ? P.ebx * e.w * 0.1 : 0, gy = e ? -P.eby * e.h * 0.12 : 0;
+            const gx = e ? P.ebx * e.w * 0.13 : 0, gy = e ? -P.eby * e.h * 0.14 : 0;
+            x += gx; y += gy;
             if (eyeWhitePart) {
               const c = eyeWhitePart.crop;
               MU[2 * k] = (x - c.x) / c.w; MU[2 * k + 1] = (y - c.y) / c.h;
             }
-            x += gx; y += gy;
           }
           blinkXform(x, y, side, o); x = o[0]; y = o[1];
           A[k] = eyeAlpha(side, false);
