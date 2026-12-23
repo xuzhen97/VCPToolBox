@@ -1,6 +1,11 @@
 // modules/chatCompletionHandler.js
 const messageProcessor = require('./messageProcessor.js');
 const { createNodeToolScope } = require('./nodeToolScope');
+const {
+  buildVcpIntentContext,
+  computeSurvivingIntentBindings,
+  recordPostReplaceIntentHash
+} = require('./vcpIntentContext.js');
 const vcpInfoHandler = require('../vcpInfoHandler.js');
 const contextManager = require('./contextManager.js');
 const contextBudget = require('./contextBudget.js');
@@ -749,6 +754,22 @@ async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, de
         // 我们从后往前替换，这样替换操作不会影响前面匹配项的索引位置（虽然 replace(str) 不依赖索引，但这是一个好习惯）
         // 这里为了简单，我们直接构建一个新的 content 字符串或使用 split/join 策略
 
+        // 提到循环外并按 i > 0 门控，避免同条 system 消息含多个 RAG 块时重复扫描，且不切片防跨界错认
+        let originalUserQuery = '';
+        if (i > 0) {
+          const intent = messageProcessor.resolveLatestIntentMessage(newMessages, {
+            vcpIntentContext: newContext?.vcpIntentContext || null,
+            endIndex: i - 1
+          });
+          originalUserQuery = intent.rawContent || '';
+          if (debugMode && intent.index !== -1) {
+            console.log(`[VCP Refresh] Found original intent query for refresh at index ${intent.index} (${intent.source}).`);
+          }
+        }
+        if (!originalUserQuery && debugMode) {
+          console.warn(`[VCP Refresh] Could not find a true user query for the RAG block at index ${i}. Refresh may be inaccurate.`);
+        }
+
         for (const match of matches) {
           const fullMatchString = match[0]; // 完整的 ... const metadataJson = match[1];    // 第一个捕获组：元数据 JSON
           const metadataJson = match[1];
@@ -761,26 +782,6 @@ async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, de
 
             if (debugMode) {
               console.log(`[VCP Refresh] 正在刷新区块 (${metadata.dbName})...`);
-            }
-
-            // V4.0: Find the last *true* user message to use as the original query
-            let originalUserQuery = '';
-            // Search backwards from the message *before* the one containing the RAG block
-            for (let j = i - 1; j >= 0; j--) {
-              const prevMsg = newMessages[j];
-              if (prevMsg.role === 'user' && typeof prevMsg.content === 'string' &&
-                !prevMsg.content.startsWith('<!-- VCP_TOOL_PAYLOAD -->') &&
-                !prevMsg.content.startsWith('[系统提示:]') &&
-                !prevMsg.content.startsWith('[系统邀请指令:]') &&
-                !messageProcessor.isMetaThinkingV3Message(prevMsg)
-              ) {
-                originalUserQuery = prevMsg.content;
-                if (debugMode) console.log(`[VCP Refresh] Found original user query for refresh at index ${j}.`);
-                break; // Found it, stop searching
-              }
-            }
-            if (!originalUserQuery && debugMode) {
-              console.warn(`[VCP Refresh] Could not find a true user query for the RAG block at index ${i}. Refresh may be inaccurate.`);
             }
 
             // 调用 RAG 插件的刷新接口, now with originalUserQuery
@@ -921,7 +922,11 @@ class ChatCompletionHandler {
     // 请求独享，PluginManager 浅拷贝配置时仍保留此对象引用。
     requestPreprocessorConfig.tavernInteraction = {};
     const isOriginalRequestStreaming = originalBody.stream === true;
-    const responseCacheKey = this.responseReplayCache.buildKey(toolScope ? `${clientIp}:${toolScope.sourceServerId}` : clientIp, id);
+    const vmpRequestedModel = originalBody.model;
+        const vmpReserved = typeof vmpRequestedModel === "string" &&
+            vmpRequestedModel.trim().toLowerCase().startsWith("vmp/");
+        let vmpRequestBinding = null;
+        const responseCacheKey = vmpReserved ? null : this.responseReplayCache.buildKey(toolScope ? `${clientIp}:${toolScope.sourceServerId}` : clientIp, id);
 
     if (responseCacheKey && this.responseReplayCache.replay(responseCacheKey, req, res)) {
       return;
@@ -931,11 +936,17 @@ class ChatCompletionHandler {
     const loopCompactionPrompt = consumeLoopCompactionPrompt(originalBody.messages);
     // 话题主工作的首页（VCPChat 随请求带来）：出站附方向卡，压缩存档附首页。
     const projectHome = createProjectHome(vcpchatExtensions?.projectHome);
-    const loopCompaction = createLoopCompaction({
+    const loopCompaction = vmpReserved ? null : createLoopCompaction({
       model: originalBody.model, requestId: id, chat: vcpchatExtensions?.loopCompaction, prompt: loopCompactionPrompt,
       checkpointAppendix: projectHome?.checkpointAppendix,
     });
     loopCompaction?.noteRequestIn(originalBody.messages);
+
+    // 命中 replay 缓存的请求直接返回，仅在真正进入预处理管线时构建请求级意图上下文。
+    const vcpIntentContext = buildVcpIntentContext(originalBody.messages, vcpchatExtensions);
+    if (vcpIntentContext) {
+      requestPreprocessorConfig.vcpIntentContext = vcpIntentContext;
+    }
 
     const abortController = new AbortController();
     const handoffGate = createHandoffGate(abortController.signal);
@@ -1067,7 +1078,25 @@ class ChatCompletionHandler {
       : 0;
 
     try {
-      if (originalBody.model) {
+      if (vmpReserved) {
+                throwIfRequestAborted();
+                const extension = this.config.resolveVmpModelExtension?.();
+                if (!extension || typeof extension.bindExtension !== "function") {
+                    throw new Error("VMP_EXTENSION_UNAVAILABLE");
+                }
+                vmpRequestBinding = await extension.bindExtension({
+                    req, model: vmpRequestedModel, signal: abortController.signal,
+                    semanticModelRouter, modelRedirectHandler, agentDelegation, occurrence
+                });
+                throwIfRequestAborted();
+                if (!vmpRequestBinding ||
+                    typeof vmpRequestBinding.transport !== "function" ||
+                    typeof vmpRequestBinding.release !== "function" ||
+                    this.config.resolveVmpModelExtension?.() !== extension ||
+                    originalBody.model !== vmpRequestedModel) {
+                    throw new Error("VMP_EXTENSION_BINDING_FAILED");
+                }
+            } else if (originalBody.model) {
         const originalModel = originalBody.model;
         const isSemanticRoutingModel = semanticModelRouter && typeof semanticModelRouter.isRoutingModel === 'function'
           ? semanticModelRouter.isRoutingModel(originalModel)
@@ -1153,7 +1182,7 @@ class ChatCompletionHandler {
       // 2) 在变量替换前完成，使后续的 SarPrompt、ChinaModel 等模型相关注入能针对真实路由模型生效。
       let semanticRoutePlan = null;
       let semanticModelFallbackCandidates = null;
-      if (semanticModelRouter && typeof semanticModelRouter.isRoutingModel === 'function' && semanticModelRouter.isRoutingModel(originalBody.model)) {
+      if (!vmpReserved && semanticModelRouter && typeof semanticModelRouter.isRoutingModel === 'function' && semanticModelRouter.isRoutingModel(originalBody.model)) {
         semanticRoutePlan = await semanticModelRouter.resolveRoute({
           requestedModel: originalBody.model,
           messages: tavernProcessedMessages,
@@ -1221,6 +1250,7 @@ class ChatCompletionHandler {
         superDetectors: this.config.superDetectors,
         DEBUG_MODE,
         signal: abortController.signal,
+        vcpIntentContext: requestPreprocessorConfig.vcpIntentContext || null,
         messages: tavernProcessedMessages, // 将近期消息列表传递下去，用于支持上下文动态折叠 (Contextual Folding)
         // 静态/混合/分布式插件上报内容由 preprocessor_order.json 中的
         // $StaticPlaceholderInjection 虚拟阶段注入，避免动态网页文本在
@@ -1240,7 +1270,13 @@ class ChatCompletionHandler {
       // 🔒 顺序处理消息（非并发），确保 agent/toolbox 的"首次展开"语义正确
       // 如果使用 Promise.all 并发，多条消息可能同时展开同一个 agent，违反"只展开一个"的约束
       let processedMessages = [];
-      for (const msg of tavernProcessedMessages) {
+      const intentCtxForReplace = processingContext.vcpIntentContext || null;
+      const survivingIntentBindings = intentCtxForReplace
+        ? computeSurvivingIntentBindings(intentCtxForReplace, tavernProcessedMessages, { allowStripContextTail: false })
+        : null;
+      const usedIntentFallbackEntries = survivingIntentBindings ? new Set() : null;
+      for (let msgIndex = 0; msgIndex < tavernProcessedMessages.length; msgIndex++) {
+        const msg = tavernProcessedMessages[msgIndex];
         throwIfRequestAborted();
         if (msg && (msg.role === 'tool' || msg.role === 'function')) {
           processedMessages.push(JSON.parse(JSON.stringify(msg)));
@@ -1271,6 +1307,17 @@ class ChatCompletionHandler {
             }
           }
           newMessage.content = newParts;
+        }
+        if (intentCtxForReplace && msg && msg.role === 'assistant') {
+          recordPostReplaceIntentHash(
+            intentCtxForReplace,
+            msgIndex,
+            msg,
+            newMessage,
+            survivingIntentBindings,
+            usedIntentFallbackEntries,
+            { allowStripContextTail: false }
+          );
         }
         processedMessages.push(newMessage);
       }
@@ -1431,7 +1478,8 @@ class ChatCompletionHandler {
         const prunedMessages = await contextManager.pruneMessagesSmart(
           processedMessages,
           budgetGuard.messageBudget(originalBody),
-          DEBUG_MODE
+          DEBUG_MODE,
+          { vcpIntentContext: requestPreprocessorConfig.vcpIntentContext || null }
         );
         if (prunedMessages !== messagesBeforePrune) {
           processedMessages = copyArrayMetadata(messagesBeforePrune, prunedMessages);
@@ -1467,7 +1515,22 @@ class ChatCompletionHandler {
       });
 
       const willStreamResponse = isOriginalRequestStreaming;
-      const nativeTools = resolveNativeVcpTools(originalBody, vcpchatExtensions, vcpToolUseForbidden);
+      let nativeTools;
+      if (!vmpReserved) {
+        nativeTools = resolveNativeVcpTools(originalBody, vcpchatExtensions, vcpToolUseForbidden);
+      } else if (vmpRequestBinding.toolMode === "text-only") {
+        const nativeKeys = ["tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"];
+        if (nativeKeys.some(key => Object.hasOwn(originalBody, key)) ||
+            (vcpchatExtensions && Object.hasOwn(vcpchatExtensions, "hostedNativeFc"))) {
+          throw new Error("VMP_NATIVE_TOOLS_UNSUPPORTED");
+        }
+        // No native debug injection. VCP text tools remain host-managed.
+        nativeTools = { body: originalBody, owned: false, explicitlyHosted: false };
+      } else if (vmpRequestBinding.toolMode === "explicit-native") {
+        nativeTools = resolveNativeVcpTools(originalBody, vcpchatExtensions, vcpToolUseForbidden, "false");
+      } else {
+        throw new Error("VMP_TOOL_MODE_UNAVAILABLE");
+      }
       originalBody = nativeTools.body;
       let finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
       // 断点压缩：新的一句也是断点。过压缩线就和首轮一起发存档；过等待线先等存档拼好再发，消息改了就重建首轮请求。
@@ -1506,7 +1569,20 @@ class ChatCompletionHandler {
       throwIfRequestAborted();
       await writeDebugLog('LogOutputAfterProcessing', finalUpstreamBody);
 
-      const sendUpstream = projectHome?.wrapFetch(fetchUpstreamWithUsage) || fetchUpstreamWithUsage;
+      const sendBoundUpstream = vmpReserved
+        ? (_nativeUrl, options) => {
+            throwIfRequestAborted();
+            if (originalBody.model !== vmpRequestedModel ||
+                typeof options?.body !== "string") {
+                throw new Error("VMP_REQUEST_CHANGED");
+            }
+            return vmpRequestBinding.transport(null, {
+                body: options.body,
+                signal: options.signal ?? abortController.signal
+            });
+        }
+        : fetchUpstreamWithUsage;
+      const sendUpstream = projectHome?.wrapFetch(sendBoundUpstream) || sendBoundUpstream;
       let firstAiAPIResponse = await sendUpstream(
         `${apiUrl}/v1/chat/completions`,
         {
@@ -1824,6 +1900,10 @@ class ChatCompletionHandler {
     } finally {
       stopCompactionKeepAlive();
       // 断点压缩：回复结束（正常、失败、中止都到这里），记日志；交接闸门忙时这一句不算它的。
+      if (vmpRequestBinding) {
+        try { vmpRequestBinding.release(); }
+        catch { console.warn("[VMP] Request release failed."); }
+      }
       loopCompaction?.atBreakpoint({ kind: 'reply_end', gateBusy: gateBusyAt({ handoffGate }) });
       loopCompaction?.noteReplyEnd();
       if (!interactionOutcomeAccepted) interactionCompletion?.fail();
