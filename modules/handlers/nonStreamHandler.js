@@ -326,15 +326,20 @@ class NonStreamHandler {
     const nonStreamSilenceNotice = (firstReadResult.silenceWarned && firstReadResult.silenceSeconds)
       ? `\n\n⚠️ 本轮上游曾 ${firstReadResult.silenceSeconds} 秒无任何返回，可能响应缓慢或中途卡顿。如后续仍无内容，建议改用流式输出。\n`
       : '';
-    const noteUpstreamUsage = (responseText, isInitial = false) => {
+    let lastSuccessfulAttemptModel = firstAiAPIResponse?.ok ? (firstAiAPIResponse?.vcpAttemptModel || null) : null;
+    const noteUpstreamUsage = (responseText, isInitial = false, responseObj = null) => {
+      const attemptModel = responseObj?.vcpAttemptModel ?? (isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
+      if (responseObj?.ok && responseObj?.vcpAttemptModel) {
+        lastSuccessfulAttemptModel = responseObj.vcpAttemptModel;
+      }
       try {
         const usage = JSON.parse(responseText)?.usage;
         if (isInitial) finalContextStore.recordUpstreamUsage(originalBody.requestId || originalBody.messageId, usage);
-        budgetGuard?.noteUsage(usage, isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
+        budgetGuard?.noteUsage(usage, attemptModel);
         this.context.loopCompaction?.noteUsage(usage); // 断点压缩按每轮的实际用量判断有没有过线
       } catch (_) { /* 非 JSON 响应没有 usage，面板保留本地估算 */ }
     };
-    noteUpstreamUsage(aiResponseText, true);
+    noteUpstreamUsage(aiResponseText, true, firstAiAPIResponse);
 
     /**
      * 工具循环每次再发上游之前的预算检查。超预算时先压缩本轮之前的工具结果，
@@ -414,6 +419,7 @@ class NonStreamHandler {
     let currentAIContentForLoop = fullContentFromAI;
     let currentParsedResponse = initParsedResponse;
     let nativeTerminalResponse = null;
+    let invalidNativeTerminal = false;
     let currentMessagesForNonStreamLoop = originalBody.messages ? JSON.parse(JSON.stringify(originalBody.messages)) : [];
     // 断点压缩（modules/vcpLoop/breakpointCompaction.js）：工具结果之后、派发下一轮之前是一个断点。
     // 过了压缩线就在旁边发存档；存档回来了，把切点之前的消息换成存档（原地改）。
@@ -504,7 +510,7 @@ class NonStreamHandler {
           if (!retryReadResult.response.ok) break;
           validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
           const retryText = retryReadResult.text;
-          noteUpstreamUsage(retryText);
+          noteUpstreamUsage(retryText, false, retryReadResult.response);
           const retryParsedResponse = extractedResponse(retryText);
           currentParsedResponse = retryParsedResponse;
           const retryMessage = retryParsedResponse.message;
@@ -525,6 +531,7 @@ class NonStreamHandler {
           continue;
         } else if (vcpToolUseForbidden || !ToolCallParser.endsWithCompleteToolRequest?.(currentAIContentForLoop)) {
           completed = false;
+          invalidNativeTerminal = true;
           break;
         }
       }
@@ -600,7 +607,7 @@ class NonStreamHandler {
           if (!retryReadResult.response.ok) break;
           validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
           const retryText = retryReadResult.text;
-          noteUpstreamUsage(retryText);
+          noteUpstreamUsage(retryText, false, retryReadResult.response);
           const retryParsedResponse = extractedResponse(retryText);
           currentParsedResponse = retryParsedResponse;
           const retryMessage = retryParsedResponse.message;
@@ -713,7 +720,7 @@ class NonStreamHandler {
           if (recursionAiResponse.ok) {
             validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
             const recursionText = recursionReadResult.text;
-            noteUpstreamUsage(recursionText);
+            noteUpstreamUsage(recursionText, false, recursionAiResponse);
             const recursionParsedResponse = extractedResponse(recursionText);
             currentParsedResponse = recursionParsedResponse;
             const recursionMessage = recursionParsedResponse.message;
@@ -866,7 +873,7 @@ class NonStreamHandler {
 
         validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
         const recursionText = recursionReadResult.text;
-        noteUpstreamUsage(recursionText);
+        noteUpstreamUsage(recursionText, false, recursionAiResponse);
         const recursionParsedResponse = extractedResponse(recursionText);
         currentParsedResponse = recursionParsedResponse;
         const recursionMessage = recursionParsedResponse.message;
@@ -896,6 +903,11 @@ class NonStreamHandler {
       if (!anyToolProcessedInCurrentIteration) break;
       recursionDepth++;
     } while (recursionDepth < maxRecursion && !(abortController && abortController.signal.aborted));
+
+    // 正文在下一轮循环开头才写入；到达轮数上限时没有下一轮，要在这里补上最后一次回答。
+    if (recursionDepth >= maxRecursion && !abortController?.signal.aborted) {
+      conversationHistoryForClient.push(currentAIContentForClient);
+    }
 
     // 静默提示只加在给用户看的正文上，不污染 conversationHistoryForClient，
     // 否则这条告警会随下一轮请求被当作助手发言送回上游。
@@ -943,7 +955,21 @@ class NonStreamHandler {
       finalJsonResponse.vcp_incomplete = true;
       finalJsonResponse.vcp_context_budget = delegationBudgetStop;
     }
+    if (agentDelegation) {
+      // 正文是各轮回答的拼接，且默认不含工具结果；委托方需要知道最后一轮写了什么。
+      finalJsonResponse.vcp_final_turn = currentAIContentForClient;
+    }
+    if (agentDelegation && lastSuccessfulAttemptModel) {
+      finalJsonResponse.vcp_selected_model = lastSuccessfulAttemptModel;
+      if (Array.isArray(semanticModelFallbackCandidates)) {
+        const selectedIdx = semanticModelFallbackCandidates.indexOf(lastSuccessfulAttemptModel);
+        if (selectedIdx > 0) {
+          finalJsonResponse.vcp_remaining_fallbacks = semanticModelFallbackCandidates.slice(selectedIdx + 1);
+        }
+      }
+    }
 
+    if (invalidNativeTerminal) finalJsonResponse.vcp_incomplete = true;
     if (writeChatLog) writeChatLog(originalBody, chatLogs);
     // OneRing 由主流程在整轮完成且响应发送完成后提交。
     if (!res.writableEnded && !res.destroyed) {
