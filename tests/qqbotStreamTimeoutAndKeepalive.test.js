@@ -6,6 +6,18 @@ const http = require('node:http');
 const { Readable } = require('node:stream');
 const StreamHandler = require('../modules/handlers/streamHandler');
 const ToolCallParser = require('../modules/vcpLoop/toolCallParser');
+
+const pluginManagerPath = require.resolve('../Plugin.js');
+require.cache[pluginManagerPath] = {
+    id: pluginManagerPath,
+    filename: pluginManagerPath,
+    loaded: true,
+    exports: {
+        updatePluginPlaceholder() {},
+        getPlugin() { return null; }
+    }
+};
+
 const qqbot = require('../Plugin/VCPQQBotServer/VCPQQBotServer.js');
 
 function createTask() {
