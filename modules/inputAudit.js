@@ -1,6 +1,6 @@
 'use strict';
 
-const { estimateTextTokens, isToolResultMessage } = require('./contextBudget');
+const { estimateTextTokens, estimatePartTokens, classifyMediaPart, isToolResultMessage } = require('./contextBudget');
 const MAX_ITEMS = 200;
 const MAX_BYTES = 16 * 1024;
 
@@ -73,11 +73,11 @@ function buildInputAudit(body, receipts = new WeakMap()) {
         if (items.length >= MAX_ITEMS) truncated = true;
         else items.push(item);
     };
-    const sum = (kind, text) => {
+    const sum = (kind, text, extraTokens = 0) => {
         const total = totals.get(kind) || { kind, count: 0, chars: 0, tokensEstimate: 0 };
         total.count++;
         total.chars += text.length;
-        total.tokensEstimate += estimateTextTokens(text);
+        total.tokensEstimate += estimateTextTokens(text) + extraTokens;
         totals.set(kind, total);
     };
     for (const [i, message] of (body.messages || []).entries()) {
@@ -88,8 +88,11 @@ function buildInputAudit(body, receipts = new WeakMap()) {
         const parts = Array.isArray(message.content) ? message.content : [message.content];
         const texts = [];
         for (const part of parts) {
-            if (['image_url', 'image', 'input_image'].includes(part?.type)) {
+            const media = classifyMediaPart(part);
+            if (media?.kind === 'image') {
                 if (!truncated) add({ kind: 'image', ...origin, ...dimensions(part) });
+            } else if (media) {
+                sum('other', '', estimatePartTokens(part));
             } else if (typeof part === 'string') texts.push(part);
             else if (typeof part?.text === 'string') texts.push(part.text);
             else if (part) add({ kind: 'other', source });

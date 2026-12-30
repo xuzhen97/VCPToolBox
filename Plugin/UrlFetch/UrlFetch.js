@@ -27,6 +27,8 @@ const browserRuntimeManager = require('../../modules/browserRuntimeManager.js');
 const { extractHtml, preparePage, extractPage } = require('./pageExtraction.js');
 const { BrowserPool } = require('./browserPool.js');
 const { decompressHttpBuffer, decodeTextBuffer, assertReadableText } = require('./httpResponseDecoder.js');
+const { parseXStatusUrl, formatDraftJsBlocks, formatFxTwitterResponse } = require('./xStatusFetcher.js');
+const { isDomainBypassed, normalizeProxyPort, resolvePreferredBrowserProxyPort } = require('./proxyPolicy.js');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const requestScope = new AsyncLocalStorage();
 let pagePool = new BrowserPool();
@@ -486,13 +488,14 @@ function isHighRiskDomain(url) {
 
 // 判断 URL 是否命中代理旁路名单（按域名后缀匹配，覆盖子域名）。
 function isProxyBypassed(targetUrl) {
-    if (!URLFETCH_DIRECT_PROXY_BYPASS.length) return false;
-    try {
-        const host = new URL(targetUrl).hostname.toLowerCase();
-        return URLFETCH_DIRECT_PROXY_BYPASS.some(domain => host === domain || host.endsWith(`.${domain}`));
-    } catch {
-        return false;
-    }
+    return isDomainBypassed(targetUrl, URLFETCH_DIRECT_PROXY_BYPASS);
+}
+
+// 为 Puppeteer 浏览器路径选择优先代理端口：命中旁路名单的国内站点返回 null，其余有配置时返回端口。
+function getPreferredBrowserProxyPort(targetUrl) {
+    const env = getCurrentUrlFetchCookieEnv();
+    const bypassList = env.FETCH_PROXY_BYPASS ?? URLFETCH_DIRECT_PROXY_BYPASS;
+    return resolvePreferredBrowserProxyPort(targetUrl, env.FETCH_PROXY_PORT, bypassList);
 }
 
 function shouldUseBrowserFirst(url, mode) {
@@ -782,7 +785,8 @@ function getDirectProxyAgent(targetUrl, enableProxy = false) {
     return directAgentCache.get('http');
 }
 
-function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
+function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false, options = {}) {
+    const allowJson = options.allowJson === true;
     return new Promise((resolve, reject) => {
         if (redirectCount > 5) {
             reject(new Error('直接读取失败: 重定向次数过多'));
@@ -800,12 +804,15 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
         checkCancelled();
         const transport = urlObj.protocol === 'https:' ? https : http;
         const proxyAgent = getDirectProxyAgent(targetUrl, enableProxy);
+        const acceptHeader = allowJson
+            ? 'application/json,text/plain;q=0.8,*/*;q=0.5'
+            : 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5';
         const req = transport.get(urlObj, {
             timeout: DIRECT_FETCH_TIMEOUT_MS,
             signal: requestScope.getStore()?.signal,
             ...(proxyAgent ? { agent: proxyAgent } : {}),
             headers: {
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+                'Accept': acceptHeader,
                 'Accept-Encoding': 'gzip, deflate, br',
                 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
@@ -819,11 +826,11 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
             if ([301, 302, 303, 307, 308].includes(statusCode) && location) {
                 res.resume();
                 const nextUrl = new URL(location, urlObj).toString();
-                if (isHighRiskDomain(nextUrl) && !isPdfUrl(nextUrl)) {
+                if (!allowJson && isHighRiskDomain(nextUrl) && !isPdfUrl(nextUrl)) {
                     reject(new Error(`直接读取失败: 重定向目标属于高风险域名 (${new URL(nextUrl).hostname})，需回退浏览器`));
                     return;
                 }
-                requestDirectHttp(nextUrl, redirectCount + 1, enableProxy).then(resolve, reject);
+                requestDirectHttp(nextUrl, redirectCount + 1, enableProxy, options).then(resolve, reject);
                 return;
             }
 
@@ -835,7 +842,7 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
 
             const contentType = String(res.headers['content-type'] || '').toLowerCase();
             const contentDisposition = String(res.headers['content-disposition'] || '');
-            const headerDeclaresPdf = isPdfResponse({
+            const headerDeclaresPdf = !allowJson && isPdfResponse({
                 url: urlObj.toString(),
                 contentType,
                 contentDisposition
@@ -843,7 +850,8 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
             const isDeclaredText = !contentType ||
                 contentType.includes('text/') ||
                 contentType.includes('html') ||
-                contentType.includes('xml');
+                contentType.includes('xml') ||
+                (allowJson && (contentType.includes('application/json') || contentType.includes('+json')));
             const contentLength = Number(res.headers['content-length'] || 0);
             const initialLimit = headerDeclaresPdf ? PDF_FETCH_MAX_BYTES : DIRECT_FETCH_MAX_BYTES;
 
@@ -859,7 +867,7 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
 
             res.on('data', chunk => {
                 totalBytes += chunk.length;
-                if (!detectedPdf && chunks.length === 0) {
+                if (!allowJson && !detectedPdf && chunks.length === 0) {
                     detectedPdf = hasPdfSignature(chunk);
                 }
 
@@ -894,7 +902,7 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
                     return;
                 }
 
-                const responseIsPdf = isPdfResponse({
+                const responseIsPdf = !allowJson && isPdfResponse({
                     url: urlObj.toString(),
                     contentType,
                     contentDisposition,
@@ -934,21 +942,35 @@ function requestDirectHttp(targetUrl, redirectCount = 0, enableProxy = false) {
     });
 }
 
-async function fetchWithDirectHttp(url) {
+async function fetchDirectPayload(url, options = {}) {
     // 代理分流：配置了代理且域名不在旁路名单 -> 先走代理，失败自动回退直连；
     // 命中旁路名单（国内站）-> 只走直连，避免境外出口导致 403 / socket hang up。
     const wantProxy = !!URLFETCH_DIRECT_PROXY_URL && !isProxyBypassed(url);
-    let payload;
     if (wantProxy) {
         try {
-            payload = await requestDirectHttp(url, 0, true);
+            return await requestDirectHttp(url, 0, true, options);
         } catch (proxyError) {
             console.error(`代理抓取失败，回退直连: ${proxyError.message}`);
-            payload = await requestDirectHttp(url, 0, false);
+            return await requestDirectHttp(url, 0, false, options);
         }
-    } else {
-        payload = await requestDirectHttp(url, 0, false);
     }
+    return await requestDirectHttp(url, 0, false, options);
+}
+
+async function fetchXStatusViaFxTwitter(url) {
+    const parsed = parseXStatusUrl(url);
+    if (!parsed) return null;
+    const payload = await fetchDirectPayload(parsed.apiUrl, { allowJson: true });
+    const data = JSON.parse(payload.body);
+    const formatted = formatFxTwitterResponse(data, url);
+    if (!formatted) {
+        throw new Error('fxtwitter 未返回可用推文正文');
+    }
+    return formatted;
+}
+
+async function fetchWithDirectHttp(url) {
+    const payload = await fetchDirectPayload(url);
     const { body, buffer, isPdf, contentType, finalUrl } = payload;
 
     if (isPdf) {
@@ -1454,6 +1476,45 @@ async function runRequest(data) {
                     mode = 'image';
                 }
 
+                let lastPuppeteerProxyPort = null;
+                const fetchWithPreferredPuppeteer = async (targetUrl, targetMode) => {
+                    const preferredPort = getPreferredBrowserProxyPort(targetUrl);
+                    lastPuppeteerProxyPort = preferredPort;
+                    return await fetchWithPuppeteer(targetUrl, targetMode, preferredPort);
+                };
+
+                const fetchTextWithDirectAndBrowserFallback = async (targetUrl, targetMode = 'text') => {
+                    try {
+                        return await fetchWithDirectHttp(targetUrl);
+                    } catch (directError) {
+                        // backend=direct：彻底禁用浏览器，直连失败直接抛出原始错误，
+                        // 避免回退 Puppeteer 后报出误导性的 "Could not find Chrome"。
+                        if (URLFETCH_BROWSER_BACKEND === 'direct') {
+                            throw directError;
+                        }
+                        console.error(`直接读取快速路径失败，回退浏览器: ${directError.message}`);
+                        if (shouldUseManagedChrome(targetUrl, targetMode)) {
+                            try {
+                                return await fetchWithManagedChrome(targetUrl, targetMode);
+                            } catch (managedError) {
+                                console.error(`managed Chrome 路径失败，回退 Puppeteer: ${managedError.message}`);
+                                return await fetchWithPreferredPuppeteer(targetUrl, targetMode);
+                            }
+                        }
+                        return await fetchWithPreferredPuppeteer(targetUrl, targetMode);
+                    }
+                };
+
+                const tryFetchXStatusFastPath = async (targetUrl) => {
+                    if (!parseXStatusUrl(targetUrl)) return null;
+                    try {
+                        return await fetchXStatusViaFxTwitter(targetUrl);
+                    } catch (fxError) {
+                        console.error(`fxtwitter 快速路径失败，回退常规抓取: ${fxError.message}`);
+                        return null;
+                    }
+                };
+
                 try {
                     if (mode === 'download') {
                         const effectiveSourceMode = downloadSourceMode === 'text' ? 'text' : 'jina';
@@ -1462,48 +1523,12 @@ async function runRequest(data) {
                                 fetchedData = await fetchWithJinaReader(url);
                             } catch (jinaError) {
                                 console.error(`Jina 下载路径失败，回退 text: ${jinaError.message}`);
-                                try {
-                                    fetchedData = await fetchWithDirectHttp(url);
-                                } catch (directError) {
-                                    // backend=direct：彻底禁用浏览器，直连失败直接抛出原始错误，
-                                    // 避免回退 Puppeteer 后报出误导性的 "Could not find Chrome"。
-                                    if (URLFETCH_BROWSER_BACKEND === 'direct') {
-                                        throw directError;
-                                    }
-                                    console.error(`直接读取快速路径失败，回退浏览器: ${directError.message}`);
-                                    if (shouldUseManagedChrome(url, 'text')) {
-                                        try {
-                                            fetchedData = await fetchWithManagedChrome(url, 'text');
-                                        } catch (managedError) {
-                                            console.error(`managed Chrome 路径失败，回退 Puppeteer: ${managedError.message}`);
-                                            fetchedData = await fetchWithPuppeteer(url, 'text');
-                                        }
-                                    } else {
-                                        fetchedData = await fetchWithPuppeteer(url, 'text');
-                                    }
-                                }
+                                fetchedData = (await tryFetchXStatusFastPath(url)) ||
+                                    (await fetchTextWithDirectAndBrowserFallback(url, 'text'));
                             }
                         } else {
-                            try {
-                                fetchedData = await fetchWithDirectHttp(url);
-                            } catch (directError) {
-                                // backend=direct：彻底禁用浏览器，直连失败直接抛出原始错误，
-                                // 避免回退 Puppeteer 后报出误导性的 "Could not find Chrome"。
-                                if (URLFETCH_BROWSER_BACKEND === 'direct') {
-                                    throw directError;
-                                }
-                                console.error(`直接读取快速路径失败，回退浏览器: ${directError.message}`);
-                                if (shouldUseManagedChrome(url, 'text')) {
-                                    try {
-                                        fetchedData = await fetchWithManagedChrome(url, 'text');
-                                    } catch (managedError) {
-                                        console.error(`managed Chrome 路径失败，回退 Puppeteer: ${managedError.message}`);
-                                        fetchedData = await fetchWithPuppeteer(url, 'text');
-                                    }
-                                } else {
-                                    fetchedData = await fetchWithPuppeteer(url, 'text');
-                                }
-                            }
+                            fetchedData = (await tryFetchXStatusFastPath(url)) ||
+                                (await fetchTextWithDirectAndBrowserFallback(url, 'text'));
                         }
 
                         if (typeof fetchedData !== 'string' || !fetchedData.trim()) {
@@ -1524,47 +1549,31 @@ async function runRequest(data) {
                     } else if (mode === 'jina') {
                         fetchedData = await fetchWithJinaReader(url);
                     } else if (mode === 'text') {
-                        if (shouldUseManagedChrome(url, mode)) {
+                        const fxText = await tryFetchXStatusFastPath(url);
+                        if (fxText) {
+                            fetchedData = fxText;
+                        } else if (shouldUseManagedChrome(url, mode)) {
                             console.error(`检测到 managed Chrome 策略，使用托管浏览器 Profile: ${url}`);
                             try {
                                 fetchedData = await fetchWithManagedChrome(url, mode);
                             } catch (managedError) {
                                 console.error(`managed Chrome 路径失败，回退 Puppeteer: ${managedError.message}`);
-                                fetchedData = await fetchWithPuppeteer(url, mode);
+                                fetchedData = await fetchWithPreferredPuppeteer(url, mode);
                             }
                         } else if (shouldUseBrowserFirst(url, mode)) {
                             console.error(`检测到浏览器优先策略，使用 Puppeteer 持久化 Profile: ${url}`);
-                            fetchedData = await fetchWithPuppeteer(url, mode);
+                            fetchedData = await fetchWithPreferredPuppeteer(url, mode);
                         } else {
-                            try {
-                                fetchedData = await fetchWithDirectHttp(url);
-                            } catch (directError) {
-                                // backend=direct：彻底禁用浏览器，直连失败直接抛出原始错误，
-                                // 避免回退 Puppeteer 后报出误导性的 "Could not find Chrome"。
-                                if (URLFETCH_BROWSER_BACKEND === 'direct') {
-                                    throw directError;
-                                }
-                                console.error(`直接读取快速路径失败，回退浏览器: ${directError.message}`);
-                                if (shouldUseManagedChrome(url, mode)) {
-                                    try {
-                                        fetchedData = await fetchWithManagedChrome(url, mode);
-                                    } catch (managedError) {
-                                        console.error(`managed Chrome 路径失败，回退 Puppeteer: ${managedError.message}`);
-                                        fetchedData = await fetchWithPuppeteer(url, mode);
-                                    }
-                                } else {
-                                    fetchedData = await fetchWithPuppeteer(url, mode);
-                                }
-                            }
+                            fetchedData = await fetchTextWithDirectAndBrowserFallback(url, mode);
                         }
                     } else {
-                        fetchedData = await fetchWithPuppeteer(url, mode);
+                        fetchedData = await fetchWithPreferredPuppeteer(url, mode);
                     }
                 } catch (e) {
                     checkCancelled();
                     if (/URLFETCH_|already running|服务已关闭/.test(String(e.code || '') + e.message)) throw e;
-                    const proxyPort = getCurrentUrlFetchCookieEnv().FETCH_PROXY_PORT;
-                    if (proxyPort && mode !== 'download') {
+                    const proxyPort = normalizeProxyPort(getCurrentUrlFetchCookieEnv().FETCH_PROXY_PORT);
+                    if (proxyPort && mode !== 'download' && proxyPort !== lastPuppeteerProxyPort) {
                         try {
                             fetchedData = await fetchWithPuppeteer(url, mode, proxyPort);
                         } catch (proxyError) {
@@ -1663,7 +1672,14 @@ module.exports = {
     processToolCall,
     shutdown,
     _poolStats: () => pagePool.stats(),
-    _directHttp: { requestDirectHttp, fetchWithDirectHttp }
+    _directHttp: { requestDirectHttp, fetchWithDirectHttp },
+    _helpers: {
+        configure,
+        getPreferredBrowserProxyPort,
+        parseXStatusUrl,
+        formatDraftJsBlocks,
+        formatFxTwitterResponse
+    }
 };
 
 if (require.main === module) {

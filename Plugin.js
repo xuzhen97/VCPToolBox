@@ -20,7 +20,7 @@ const { assertToolArgsWithinLimit } = require('./modules/payloadLimits');
 const { referencesVault } = require('./modules/protectedToolArgs');
 const trust = require('./modules/trustRuntime');
 const { issueCallbackToken } = require('./modules/pluginCallbackCredential');
-const CORE_API_CONFIG_CONSUMERS = new Set(['AgentAssistant', 'AgentDream', 'OneRing', 'VCPBridgeServer', 'VCPTimeLine']);
+const CORE_API_CONFIG_CONSUMERS = new Set(['AgentAssistant', 'AgentDream', 'OneRing', 'VCPBridgeServer', 'VCPTimeLine', 'VCPQQBotServer']);
 
 function addTrustedStdioUpstream(plugin, env) {
     if (plugin.pluginType !== 'synchronous' || plugin.communication?.protocol !== 'stdio') return;

@@ -24,6 +24,8 @@ const ALLOWED_DIRECTORIES = (process.env.ALLOWED_DIRECTORIES || '')
 // The canvas directory is no longer automatically added to the allowed list.
 // It can be added manually to config.env if needed for a specific setup.
 const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE) || 20971520; // 20MB default
+const ALLOW_INLINE_AV_MEDIA = process.env.ALLOW_INLINE_AV_MEDIA === 'true';
+const MAX_INLINE_AV_BYTES = parseInt(process.env.MAX_INLINE_AV_BYTES) || 4194304; // 4MB default when inline A/V is enabled
 const MAX_DIRECTORY_ITEMS = parseInt(process.env.MAX_DIRECTORY_ITEMS) || 1000;
 const MAX_SEARCH_RESULTS = parseInt(process.env.MAX_SEARCH_RESULTS) || 100;
 const DEBUG_MODE = process.env.DEBUG_MODE === 'true';
@@ -542,15 +544,50 @@ async function readFile(filePath, encoding = 'utf8', lines) {
     }
 
     const extension = path.extname(filePath).toLowerCase();
+    const imageExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
+    const audioExtensions = ['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a'];
+    const videoExtensions = ['.mp4', '.webm', '.mov'];
+    const isAudioExt = audioExtensions.includes(extension);
+    const isVideoExt = videoExtensions.includes(extension);
+
+    // 音视频默认不直接内联 base64，防止几十 MB 媒体撑爆上下文或被网关当作超长文本。
+    if ((isAudioExt || isVideoExt) && (!ALLOW_INLINE_AV_MEDIA || stats.size > MAX_INLINE_AV_BYTES)) {
+      const mediaKind = isVideoExt ? '视频' : '音频';
+      const mimeType = isVideoExt
+        ? `video/${extension.slice(1)}`
+        : `audio/${extension.slice(1).replace('mp3', 'mpeg')}`;
+      const skipReason = !ALLOW_INLINE_AV_MEDIA
+        ? '音视频文件默认不直接内联 base64 到对话上下文，以免撑爆 Token 限制'
+        : `文件体积 (${formatFileSize(stats.size)}) 超过内联媒体上限 (${formatFileSize(MAX_INLINE_AV_BYTES)})`;
+      const advice = isVideoExt
+        ? '如需检查画面，请先用 ffmpeg 抽帧为压缩图片后再调用 ReadFile，或直接通过分享链接/元信息检查。'
+        : '如需分析音频，请使用专用音频转写/多模态工具，勿直接将原始大音频内联到主对话。';
+      const fileName = path.basename(filePath);
+      const summaryText = `已检查${mediaKind}文件 '${fileName}' (${formatFileSize(stats.size)}, ${mimeType})。\n[已跳过内联媒体数据] ${skipReason}。${advice}\n文件路径: ${filePath}`;
+      return {
+        success: true,
+        data: {
+          size: stats.size,
+          sizeFormatted: formatFileSize(stats.size),
+          lastModified: stats.mtime.toISOString(),
+          encoding: 'utf8',
+          isExtracted: false,
+          skippedInlineMedia: true,
+          mimeType,
+          fileName,
+          filePath,
+          lines: null,
+          detectedEncoding: null,
+          content: [{ type: 'text', text: summaryText }]
+        }
+      };
+    }
+
     let content;
     let isExtracted = false;
 
     // Read file as buffer for parsers
     const fileBuffer = await fs.readFile(filePath);
-
-    const imageExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
-    const audioExtensions = ['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a'];
-    const videoExtensions = ['.mp4', '.webm', '.mov'];
 
     if (extension === '.pdf') {
       const parser = new PDFParse({ data: fileBuffer });

@@ -30,6 +30,8 @@ FileOperator（内部名称ServerFileOperator）是 VCP 的核心文件系统插
 | `WEB_FILE_DIR` | WebReadFile/DownloadFile 的默认文件存储目录，优先级高于 DEFAULT_DOWNLOAD_DIR | VCPToolBox/file/ |
 | `BASE_PATH` | 解析裸相对路径（如 `Plugin/foo/bar`）的基准目录 | VCPToolBox 根目录 |
 | `MAX_FILE_SIZE` | 允许操作的最大文件大小（字节） | 20971520 (20MB) |
+| `ALLOW_INLINE_AV_MEDIA` | ReadFile 是否允许将音频/视频文件内联为 base64 数据 URI（默认禁用以防撑爆上下文） | false |
+| `MAX_INLINE_AV_BYTES` | 当启用 `ALLOW_INLINE_AV_MEDIA=true` 时允许内联的音视频最大字节数 | 4194304 (4MB) |
 | `MAX_DIRECTORY_ITEMS` | ListDirectory 返回的最大条目数 | 1000 |
 | `MAX_SEARCH_RESULTS` | SearchFiles 返回的最大结果数 | 100 |
 | `ENABLE_RECURSIVE_OPERATIONS` | 是否允许递归目录操作 | true |
@@ -42,7 +44,7 @@ FileOperator（内部名称ServerFileOperator）是 VCP 的核心文件系统插
 
 | 命令 | 说明 |
 |------|------|
-| `ReadFile` | 读取文件内容，自动解析 PDF/Word/Excel/CSV |
+| `ReadFile` | 读取文件内容，自动解析 PDF/Word/Excel/CSV 及图片；音视频默认仅返回元信息 |
 | `WebReadFile` | 从URL 下载文件后读取内容 |
 | `FileInfo` | 获取文件或目录的详细元信息 |
 
@@ -238,6 +240,7 @@ content:「始exp」{
 4. **路径安全**：如果配置了 ALLOWED_DIRECTORIES，所有操作都会验证路径是否在白名单内
 5. **大文件限制**：默认最大 20MB（20971520 字节），可通过 MAX_FILE_SIZE 调整
 6. **文档解析**：ReadFile 自动识别 PDF/Word/Excel/CSV 并提取文本，无需额外配置
+7. **音视频防呆保护**：ReadFile 对 `.png/.jpg/.jpeg/.gif/.webp` 图片仍返回视觉多模态数据；对 `.mp4/.webm/.mov` 视频与 `.mp3/.wav/.ogg/.flac/.aac/.m4a` 音频默认仅返回大小、MIME 与路径元信息，不再整段内联 base64，防止工具循环撑爆模型上下文（如需查看视频画面，建议先用 `ffmpeg` 抽帧为图片后再读取）。
 
 ## 文件结构
 
