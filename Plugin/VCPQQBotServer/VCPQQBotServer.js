@@ -706,12 +706,17 @@ function createGroupTransport(groupOpenid) {
   };
 }
 
+function formatToolTrail(toolHistory, limit = 5) {
+  if (!Array.isArray(toolHistory) || toolHistory.length === 0) return '';
+  return toolHistory.slice(-limit).map(t => `${t.name}(${t.status})`).join(' → ');
+}
+
 function formatTaskStatusText(task) {
   const elapsedSec = Math.max(1, Math.round((Date.now() - task.startedAt) / 1000));
-  const recentTools = task.toolHistory.length > 0
-    ? `\n- 最近步骤：${task.toolHistory.slice(-3).map(t => `${t.name}(${t.status})`).join(' → ')}`
-    : '';
-  return `📊 当前状态：${task.currentStage}\n- 已耗时：${elapsedSec} 秒\n- 已完成工具：${task.toolRounds} 轮${recentTools}`;
+  const hardLimitSec = Math.round(normalizeInteger(config.QQBotHardTimeoutMs, 900000) / 1000);
+  const recentTools = formatToolTrail(task.toolHistory, 5);
+  const recentLine = recentTools ? `\n- 最近步骤：${recentTools}` : '';
+  return `📊 当前状态：${task.currentStage}\n- 已耗时：${elapsedSec} / ${hardLimitSec} 秒\n- 已完成工具：${task.toolRounds} 轮${recentLine}`;
 }
 
 function enqueueTaskSend(task, fn) {
@@ -883,6 +888,7 @@ async function executeChatTask({
     lastProgressSentAt: 0,
     leadTextSent: false,
     leadText: '',
+    partialReplyText: '',
     handoffNotified: false,
     toolRounds: 0,
     toolHistory: [],
@@ -930,7 +936,9 @@ async function executeChatTask({
         task.handoffNotified = true;
         if (canSendMidTaskMessage(task)) {
           const elapsedSec = Math.round(elapsedMs / 1000);
-          const msg = `⏳ 这个任务步骤较多（已用时 ${elapsedSec} 秒，完成 ${task.toolRounds} 轮工具），仍在后台继续执行中。完成后我会尽快发您；随时可发 /status 刷新回复窗口或 /stop 中止。`;
+          const trail = formatToolTrail(task.toolHistory, 3);
+          const trailNote = trail ? `（最近：${trail}）` : '';
+          const msg = `⏳ 这个任务步骤较多（已用时 ${elapsedSec} 秒，完成 ${task.toolRounds} 轮工具${trailNote}），仍在后台继续执行中。完成后我会尽快发您；随时可发 /status 刷新回复窗口或 /stop 中止。`;
           const targetMsgId = task.latestMsgId || null;
           enqueueTaskSend(task, () => transport.sendText(msg, targetMsgId));
         }
@@ -945,8 +953,9 @@ async function executeChatTask({
           task.progressSentCount += 1;
           task.lastProgressSentAt = now;
           const elapsedSec = Math.round(elapsedMs / 1000);
+          const lastTool = task.toolHistory.length ? task.toolHistory[task.toolHistory.length - 1] : null;
           const toolNote = task.toolRounds > 0
-            ? `，已完成 ${task.toolRounds} 轮工具${task.toolHistory.length ? `（最近：${task.toolHistory[task.toolHistory.length - 1].name}）` : ''}`
+            ? `，已完成 ${task.toolRounds} 轮工具${lastTool ? `（最近：${lastTool.name} ${lastTool.status}）` : ''}`
             : '';
           const msg = `⏳ 仍在推进中（${task.currentStage}，已用时 ${elapsedSec} 秒${toolNote}）...`;
           const targetMsgId = task.latestMsgId || null;
@@ -1008,18 +1017,25 @@ async function executeChatTask({
   } catch (error) {
     const elapsedSec = Math.max(1, Math.round((Date.now() - task.startedAt) / 1000));
     const reason = task.abortReason;
-    let userMsg = `处理消息时出错：${error.message}`;
-    let historyNote = `[系统备注：上一轮在耗时 ${elapsedSec} 秒、执行 ${task.toolRounds} 轮工具后失败（${error.message}），未完整收口。]`;
+    const trailSummary = formatToolTrail(task.toolHistory, 8);
+    const trailUserLine = trailSummary ? `\n已执行步骤：${trailSummary}` : '';
+    const trailHistoryTag = trailSummary ? ` 已完成轨迹：${trailSummary}。` : '';
+    const partialSnippet = task.partialReplyText ? truncateInline(task.partialReplyText, 400) : '';
+    const partialTag = partialSnippet ? ` 中断前已生成片段：${partialSnippet}。` : '';
+    const resumeRule = '若用户要求继续，请直接基于上述已成功/失败的步骤接续推进或切换替代方案，切勿从头重复已完成步骤，并在拿到阶段性成果后立即回复用户。';
+
+    let userMsg = `处理消息时出错：${error.message}${trailUserLine}`;
+    let historyNote = `[系统备注：上一轮在耗时 ${elapsedSec} 秒、执行 ${task.toolRounds} 轮工具后失败（${error.message}），未完整收口。${trailHistoryTag}${partialTag}${resumeRule}]`;
 
     if (reason === 'user_cancelled') {
-      userMsg = `🛑 任务已中止（已运行 ${elapsedSec} 秒，完成 ${task.toolRounds} 轮工具）。`;
-      historyNote = `[系统备注：上一轮任务在运行 ${elapsedSec} 秒、完成 ${task.toolRounds} 轮工具后由用户手动中止。]`;
+      userMsg = `🛑 任务已中止（已运行 ${elapsedSec} 秒，完成 ${task.toolRounds} 轮工具）。${trailUserLine}`;
+      historyNote = `[系统备注：上一轮任务在运行 ${elapsedSec} 秒、完成 ${task.toolRounds} 轮工具后由用户手动中止。${trailHistoryTag}${partialTag}]`;
     } else if (reason === 'idle_timeout') {
-      userMsg = `⏱️ 任务空闲超时中断（已累计运行 ${elapsedSec} 秒、完成 ${task.toolRounds} 轮工具，连续 ${Math.round(idleTimeoutMs / 1000)} 秒无新响应）。您可以发“继续”让我接着处理。`;
-      historyNote = `[系统备注：上一轮在运行 ${elapsedSec} 秒、完成 ${task.toolRounds} 轮工具后因空闲超时中断。若用户要求继续，请基于已有进度精简步骤完成收尾。]`;
+      userMsg = `⏱️ 任务空闲超时中断（已累计运行 ${elapsedSec} 秒、完成 ${task.toolRounds} 轮工具，连续 ${Math.round(idleTimeoutMs / 1000)} 秒无新响应）。${trailUserLine}\n您可以发“继续”让我接着处理。`;
+      historyNote = `[系统备注：上一轮在运行 ${elapsedSec} 秒、完成 ${task.toolRounds} 轮工具后因空闲超时中断。${trailHistoryTag}${partialTag}${resumeRule}]`;
     } else if (reason === 'hard_timeout') {
-      userMsg = `⏱️ 任务达到最长运行时限（${elapsedSec} 秒，完成 ${task.toolRounds} 轮工具）已自动中止。您可以拆小一步或发“继续”。`;
-      historyNote = `[系统备注：上一轮达到总时长上限（${elapsedSec} 秒、${task.toolRounds} 轮工具）中止。]`;
+      userMsg = `⏱️ 任务达到最长运行时限（${elapsedSec} 秒，完成 ${task.toolRounds} 轮工具）已自动中止。${trailUserLine}\n您可以拆小一步或发“继续”。`;
+      historyNote = `[系统备注：上一轮达到总时长上限（${elapsedSec} 秒、${task.toolRounds} 轮工具）中止。${trailHistoryTag}${partialTag}${resumeRule}]`;
     }
 
     appendHistory(historyKey, {
@@ -1602,6 +1618,13 @@ function createStreamProtocolFilter({ onLeadSegment, onToolSummary } = {}) {
       rawBuffer += chunkText;
       processBuffer(false);
     },
+    snapshot() {
+      return {
+        remainderText: sanitizeForQQ(cleanRemainder),
+        fullText: sanitizeForQQ(fullCleanText),
+        leadTriggered
+      };
+    },
     finish() {
       processBuffer(true);
       if (state === 'NORMAL') {
@@ -1723,6 +1746,7 @@ async function callVcpChatStream(openid, currentContent, task, callbacks = {}) {
       for (const item of items) task.toolHistory.push(item);
       if (task.toolHistory.length > 20) task.toolHistory.splice(0, task.toolHistory.length - 20);
       task.currentStage = '工具执行完成，整理中';
+      task.partialReplyText = filter.snapshot().remainderText;
     }
   });
 
@@ -1768,6 +1792,7 @@ async function callVcpChatStream(openid, currentContent, task, callbacks = {}) {
   await new Promise((resolve, reject) => {
     const stream = response.data;
     const onAbort = () => {
+      if (task) task.partialReplyText = filter.snapshot().remainderText;
       try { stream.destroy(); } catch (_) {}
       reject(new Error(`ABORTED:${task.abortReason || 'aborted'}`));
     };
@@ -1797,6 +1822,7 @@ async function callVcpChatStream(openid, currentContent, task, callbacks = {}) {
 
     stream.on('error', (err) => {
       task.abortController.signal.removeEventListener('abort', onAbort);
+      if (task) task.partialReplyText = filter.snapshot().remainderText;
       if (task.abortController.signal.aborted) {
         reject(new Error(`ABORTED:${task.abortReason || 'aborted'}`));
         return;
@@ -2549,6 +2575,8 @@ module.exports = {
     buildUserMessageText,
     buildVcpChatPayload,
     callVcpChatStream,
+    formatTaskStatusText,
+    formatToolTrail,
     setConfig: (nextConfig) => { config = { ...(nextConfig || {}) }; },
     sanitizeForQQ,
     createStreamProtocolFilter,

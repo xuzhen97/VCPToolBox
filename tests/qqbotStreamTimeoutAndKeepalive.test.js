@@ -179,3 +179,55 @@ test('StreamHandler emits keepalive during archery error continuation fetch', as
     assert.equal(outcome.completed, true);
     assert.equal(res.writableEnded, true);
 });
+
+test('formatToolTrail, formatTaskStatusText and filter.snapshot preserve partial context on abort', async () => {
+    qqbot._private.setConfig({ PORT: 6005, Key: 'test-key', QQBotHardTimeoutMs: 900000 });
+    const filter = qqbot._private.createStreamProtocolFilter();
+    filter.push('先说明思路再动手。\n');
+    filter.push('<<<[TOOL_REQUEST]>>>tool_name:「始」A「末」<<<[END_TOOL_REQUEST]>>>');
+    filter.push('[本轮工具调用摘要:]A 调用失败。[本轮工具调用摘要结束]');
+    filter.push('第一段阶段结论已整理好。');
+    const snap = filter.snapshot();
+    assert.match(snap.remainderText, /第一段阶段结论已整理好/);
+
+    const task = createTask();
+    task.startedAt = Date.now() - 12000;
+    task.toolRounds = 2;
+    task.toolHistory = [
+        { name: 'ToolA', status: '调用成功' },
+        { name: 'ToolB', status: '调用失败' }
+    ];
+    const statusText = qqbot._private.formatTaskStatusText(task);
+    assert.match(statusText, /\/ 900 秒/);
+    assert.match(statusText, /ToolA\(调用成功\) → ToolB\(调用失败\)/);
+
+    const sockets = new Set();
+    const srv = http.createServer((req, res) => {
+        sockets.add(res.socket);
+        req.resume();
+        req.on('end', () => {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '中断前已保留的文字' } }] })}\n\n`);
+        });
+    });
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    const { port } = srv.address();
+    try {
+        qqbot._private.setConfig({ PORT: port, Key: 'test-key', QQBotStreamConnectTimeoutMs: 1000 });
+        const abortTask = createTask();
+        setTimeout(() => {
+            abortTask.abortReason = 'hard_timeout';
+            abortTask.abortController.abort();
+        }, 120);
+        await assert.rejects(
+            () => qqbot._private.callVcpChatStream('openid-abort', 'hi', abortTask),
+            /ABORTED:hard_timeout/
+        );
+        assert.match(abortTask.partialReplyText, /中断前已保留的文字/);
+    } finally {
+        for (const s of sockets) {
+            try { s.destroy(); } catch (_) {}
+        }
+        await new Promise(resolve => srv.close(resolve));
+    }
+});
