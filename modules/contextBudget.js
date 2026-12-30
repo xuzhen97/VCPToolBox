@@ -16,6 +16,7 @@
 const ESTIMATED_TOKEN_CHAR_DIVISOR = 3;
 const MESSAGE_OVERHEAD_TOKENS = 4;
 const IMAGE_PART_TOKENS = 765;
+const VIDEO_OPAQUE_TOKENS = 8192;
 const OPAQUE_PART_TOKENS = 256;
 const MIN_RATIO = 0.4;
 const MAX_RATIO = 2.5;
@@ -116,11 +117,57 @@ function estimateTextTokens(text) {
     return Math.ceil((chinese + text.length) / ESTIMATED_TOKEN_CHAR_DIVISOR);
 }
 
+function base64ByteLength(value) {
+    if (typeof value !== 'string' || value.length === 0) return 0;
+    const trimmed = value.trim();
+    if (/^(?:https?|file):\/\//i.test(trimmed)) return 0;
+    let raw = trimmed;
+    if (/^data:/i.test(trimmed)) {
+        const marker = ';base64,';
+        const markerIndex = trimmed.toLowerCase().indexOf(marker);
+        if (markerIndex === -1) return 0;
+        raw = trimmed.slice(markerIndex + marker.length);
+    }
+    const normalized = raw.replace(/\s+/g, '');
+    if (!normalized) return 0;
+    const padding = (normalized.match(/=+$/) || [''])[0].length;
+    return Math.max(0, Math.floor((normalized.length * 3) / 4) - padding);
+}
+
+function classifyMediaPart(part) {
+    if (!part || typeof part !== 'object') return null;
+    if (part.type === 'video_url' || part.type === 'video') {
+        const url = typeof part.video_url === 'string' ? part.video_url : (part.video_url?.url || part.url || '');
+        return { kind: 'video', data: typeof part.data === 'string' ? part.data : url };
+    }
+    if (part.type === 'input_audio' || part.type === 'audio') {
+        const data = part.input_audio?.data || part.audio?.data || part.data || part.audio_url?.url || part.url || '';
+        return { kind: 'audio', data };
+    }
+    if (part.type === 'image_url' || part.type === 'image' || part.type === 'input_image') {
+        const url = typeof part.image_url === 'string' ? part.image_url : (part.image_url?.url || part.url || '');
+        if (typeof url === 'string') {
+            if (/^data:video\//i.test(url)) return { kind: 'video', data: url };
+            if (/^data:audio\//i.test(url)) return { kind: 'audio', data: url };
+        }
+        return { kind: 'image', data: url };
+    }
+    return null;
+}
+
 function estimatePartTokens(part) {
     if (typeof part === 'string') return estimateTextTokens(part);
     if (!part || typeof part !== 'object') return 0;
     if (typeof part.text === 'string') return estimateTextTokens(part.text);
-    if (part.type === 'image_url' || part.type === 'image' || part.type === 'input_image') return IMAGE_PART_TOKENS;
+    const media = classifyMediaPart(part);
+    if (media) {
+        if (media.kind === 'image') return IMAGE_PART_TOKENS;
+        const bytes = base64ByteLength(media.data);
+        if (media.kind === 'video') {
+            return bytes > 0 ? Math.max(IMAGE_PART_TOKENS, Math.ceil((bytes / 1024) * 64)) : VIDEO_OPAQUE_TOKENS;
+        }
+        return bytes > 0 ? Math.max(OPAQUE_PART_TOKENS, Math.ceil((bytes / 1024) * 32)) : OPAQUE_PART_TOKENS;
+    }
     return OPAQUE_PART_TOKENS;
 }
 
@@ -170,7 +217,7 @@ function countImageParts(body) {
     for (const message of Array.isArray(body?.messages) ? body.messages : []) {
         if (!Array.isArray(message?.content)) continue;
         for (const part of message.content) {
-            if (part && (part.type === 'image_url' || part.type === 'image' || part.type === 'input_image')) count++;
+            if (classifyMediaPart(part)?.kind === 'image') count++;
         }
     }
     return count;
@@ -566,6 +613,8 @@ module.exports = {
     estimateMessageTokens,
     estimateMessagesTokens,
     estimateBodyTokens,
+    estimatePartTokens,
+    classifyMediaPart,
     isToolResultMessage,
     isRealUserMessage,
     slimEarlierToolResults,
