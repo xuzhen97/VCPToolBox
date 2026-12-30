@@ -1365,37 +1365,57 @@ class StreamHandler {
         })}\n\n`);
       };
 
+      const startLoopKeepAlive = () => {
+        touchRequestActivity?.();
+        const timer = setInterval(() => {
+          touchRequestActivity?.();
+          if (!res.writableEnded && !res.destroyed) {
+            try {
+              res.write(': vcp-tool-keepalive\n\n');
+            } catch (e) { /* ignore */ }
+          }
+        }, 5000);
+        timer.unref?.();
+        return () => clearInterval(timer);
+      };
+
       // 执行 Archery 调用
-      const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
-        try {
-          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, {
-            sourceServerName: this.context.sourceServerName,
-            vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
-          });
-          const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
+      const stopArcheryExecKeepAlive = archeryCalls.length > 0 ? startLoopKeepAlive() : () => {};
+      let archeryLogs;
+      try {
+        archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
+          try {
+            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, {
+              sourceServerName: this.context.sourceServerName,
+              vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
+            });
+            const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
-          if (isError) {
-            archeryStatusSummaryItems.push(`${toolCall.name} 调用失败${result.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
-            archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: [{
-              type: 'text',
-              text: `[异步工具 "${toolCall.name}" 返回了错误，请注意]:\n${result.content[0].text}`
-            }] };
-          } else if (result.approvalFeedbackContent?.length) {
-            // 用户明确输入的审核留言优先于 archery 静默；只回灌留言，不回灌成功业务输出。
-            archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
-          }
+            if (isError) {
+              archeryStatusSummaryItems.push(`${toolCall.name} 调用失败${result.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
+              archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: [{
+                type: 'text',
+                text: `[异步工具 "${toolCall.name}" 返回了错误，请注意]:\n${result.content[0].text}`
+              }] };
+            } else if (result.approvalFeedbackContent?.length) {
+              // 用户明确输入的审核留言优先于 archery 静默；只回灌留言，不回灌成功业务输出。
+              archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
+            }
 
-          const forceThisOne = !shouldShowVCP && toolCall.markHistory;
-          if ((shouldShowVCP || forceThisOne) && !res.writableEnded && (isError || forceThisOne)) {
-            const text = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
-            if (text) visibleToolResults.push(text);
+            const forceThisOne = !shouldShowVCP && toolCall.markHistory;
+            if ((shouldShowVCP || forceThisOne) && !res.writableEnded && (isError || forceThisOne)) {
+              const text = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
+              if (text) visibleToolResults.push(text);
+            }
+            return { tool: toolCall, result: result.content };
+          } catch (e) {
+            console.error(`[VCP Stream Loop Archery Error] ${toolCall.name}:`, e);
+            return { tool: toolCall, result: [{ type: 'text', text: String(e.message) }] };
           }
-          return { tool: toolCall, result: result.content };
-        } catch (e) {
-          console.error(`[VCP Stream Loop Archery Error] ${toolCall.name}:`, e);
-          return { tool: toolCall, result: [{ type: 'text', text: String(e.message) }] };
-        }
-      }));
+        }));
+      } finally {
+        stopArcheryExecKeepAlive();
+      }
       const archeryGroups = archeryReceiptGroups.filter(Boolean);
       const archeryErrorContents = archeryGroups.flatMap(group => group.parts);
       const textProtocolErrorGroups = !nativeTurn
@@ -1424,27 +1444,33 @@ class StreamHandler {
           } catch (e) { }
         }
 
-        if (this.context.handoffGate?.isReady()) await waitForHandoff();
-        if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
-        const archeryRoundStart = await loopBreakpoint(roundStartIndex);
-        if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
-        const archeryLoopBody = prepareLoopRequest(archeryRoundStart);
-        if (!archeryLoopBody) { completed = false; break; }
-        const nextAiAPIResponse = await fetchWithRetry(
-          `${apiUrl}/v1/chat/completions`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-              Accept: 'text/event-stream',
+        const stopArcheryRetryKeepAlive = startLoopKeepAlive();
+        let nextAiAPIResponse;
+        try {
+          if (this.context.handoffGate?.isReady()) await waitForHandoff();
+          if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
+          const archeryRoundStart = await loopBreakpoint(roundStartIndex);
+          if (abortController.signal.aborted || res.writableEnded || res.destroyed) break;
+          const archeryLoopBody = prepareLoopRequest(archeryRoundStart);
+          if (!archeryLoopBody) { completed = false; break; }
+          nextAiAPIResponse = await fetchWithRetry(
+            `${apiUrl}/v1/chat/completions`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+                Accept: 'text/event-stream',
+              },
+              body: JSON.stringify(archeryLoopBody),
+              signal: abortController.signal,
             },
-            body: JSON.stringify(archeryLoopBody),
-            signal: abortController.signal,
-          },
-          { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
-            noteLoopDispatch: noteLoopSend(archeryLoopBody, recursionDepth + 2) }
-        );
+            { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
+              noteLoopDispatch: noteLoopSend(archeryLoopBody, recursionDepth + 2) }
+          );
+        } finally {
+          stopArcheryRetryKeepAlive();
+        }
 
         if (nextAiAPIResponse.ok) {
           let nextAIResponseData = await processAIResponseStreamHelper(nextAiAPIResponse, false);
@@ -1493,16 +1519,7 @@ class StreamHandler {
       }
 
       // 执行普通调用（启动 SSE 保活心跳并刷新请求活性时间戳，防止长耗时工具/RAG刷新/下轮首字等待期间连接被误判为空闲）
-      touchRequestActivity?.();
-      const loopKeepAliveTimer = setInterval(() => {
-        touchRequestActivity?.();
-        if (!res.writableEnded && !res.destroyed) {
-          try {
-            res.write(': vcp-tool-keepalive\n\n');
-          } catch (e) { /* ignore */ }
-        }
-      }, 5000);
-      loopKeepAliveTimer.unref?.();
+      const stopLoopKeepAlive = startLoopKeepAlive();
       let toolResults;
       try {
         toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, {
@@ -1510,7 +1527,7 @@ class StreamHandler {
           vcpIntentContext: requestPreprocessorConfig?.vcpIntentContext || null
         });
       } catch (toolExecErr) {
-        clearInterval(loopKeepAliveTimer);
+        stopLoopKeepAlive();
         throw toolExecErr;
       }
 
@@ -1621,7 +1638,7 @@ class StreamHandler {
             noteLoopDispatch: noteLoopSend(loopBody, recursionDepth + 2) }
         );
       } finally {
-        clearInterval(loopKeepAliveTimer);
+        stopLoopKeepAlive();
       }
 
       if (!nextAiAPIResponse.ok) {

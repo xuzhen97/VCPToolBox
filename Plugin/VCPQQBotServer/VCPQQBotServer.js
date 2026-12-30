@@ -1,4 +1,5 @@
 const axios = require('axios');
+const crypto = require('crypto');
 const WebSocket = require('ws');
 const { StringDecoder } = require('string_decoder');
 const pluginManager = require('../../Plugin.js');
@@ -1416,7 +1417,7 @@ function getHistory(openid) {
   return histories.get(String(openid)) || [];
 }
 
-function buildVcpChatPayload(openid, currentContent = null, stream = false) {
+function buildVcpChatPayload(openid, currentContent = null, stream = false, options = {}) {
   const port = config.PORT;
   const key = config.Key;
   if (!port || !key) throw new Error('VCP PORT 或 Key 未注入。');
@@ -1436,7 +1437,9 @@ function buildVcpChatPayload(openid, currentContent = null, stream = false) {
     ...userMessages
   ];
 
+  const requestId = options.requestId || `qqbot_${crypto.randomUUID()}`;
   const payload = {
+    requestId,
     messages,
     stream,
     user: `qq_c2c_${openid}`,
@@ -1639,18 +1642,54 @@ async function callVcpChat(openid, currentContent = null, signal = undefined) {
 
 async function callVcpChatStream(openid, currentContent, task, callbacks = {}) {
   const { port, key, payload } = buildVcpChatPayload(openid, currentContent, true);
+  if (task) task.requestId = payload.requestId;
   const connectTimeoutMs = normalizeInteger(config.QQBotStreamConnectTimeoutMs, 60000);
 
-  const response = await axios.post(`http://127.0.0.1:${port}/v1/chat/completions`, payload, {
-    headers: {
-      Authorization: `Bearer ${key}`,
-      Accept: 'text/event-stream',
-      'Content-Type': 'application/json'
-    },
-    responseType: 'stream',
-    timeout: connectTimeoutMs,
-    signal: task.abortController.signal
-  });
+  // 仅在建连与等待响应头阶段执行超时；不把 timeout 传给 axios，避免其底层 req.setTimeout 在长流期残留并误杀 SSE
+  const connectController = new AbortController();
+  const forwardTaskAbort = () => connectController.abort();
+  if (task.abortController.signal.aborted) {
+    connectController.abort();
+  } else {
+    task.abortController.signal.addEventListener('abort', forwardTaskAbort, { once: true });
+  }
+  let connectTimedOut = false;
+  const connectTimer = connectTimeoutMs > 0
+    ? setTimeout(() => {
+        connectTimedOut = true;
+        connectController.abort();
+      }, connectTimeoutMs)
+    : null;
+  if (connectTimer && typeof connectTimer.unref === 'function') connectTimer.unref();
+
+  let response;
+  try {
+    response = await axios.post(`http://127.0.0.1:${port}/v1/chat/completions`, payload, {
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: 'text/event-stream',
+        'Content-Type': 'application/json'
+      },
+      responseType: 'stream',
+      timeout: 0,
+      signal: connectController.signal
+    });
+  } catch (err) {
+    if (connectTimedOut && !task.abortController.signal.aborted) {
+      throw new Error(`连接 VCP 主服务器响应头超时（>${Math.round(connectTimeoutMs / 1000)}秒）`);
+    }
+    if (task.abortController.signal.aborted) {
+      throw new Error(`ABORTED:${task.abortReason || 'aborted'}`);
+    }
+    throw err;
+  } finally {
+    if (connectTimer) clearTimeout(connectTimer);
+    task.abortController.signal.removeEventListener('abort', forwardTaskAbort);
+  }
+
+  if (typeof response.request?.setTimeout === 'function') {
+    response.request.setTimeout(0);
+  }
 
   const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
   if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
@@ -1758,6 +1797,10 @@ async function callVcpChatStream(openid, currentContent, task, callbacks = {}) {
 
     stream.on('error', (err) => {
       task.abortController.signal.removeEventListener('abort', onAbort);
+      if (task.abortController.signal.aborted) {
+        reject(new Error(`ABORTED:${task.abortReason || 'aborted'}`));
+        return;
+      }
       reject(err);
     });
   });
@@ -2504,6 +2547,9 @@ module.exports = {
     extractAssistantText,
     computeIntents,
     buildUserMessageText,
+    buildVcpChatPayload,
+    callVcpChatStream,
+    setConfig: (nextConfig) => { config = { ...(nextConfig || {}) }; },
     sanitizeForQQ,
     createStreamProtocolFilter,
     parseControlCommand,
