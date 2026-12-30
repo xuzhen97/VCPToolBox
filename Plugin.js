@@ -15,6 +15,7 @@ const jevToolReview = require('./modules/jevToolReview');
 const { hasFoldMarkers, buildDynamicFoldObject } = require('./modules/foldProtocol');
 const { sanitizeToolResult } = require('./modules/toolResultPrivacyGuard');
 const toolCallRecordStore = require('./modules/toolCallRecordStore');
+const humanScope = require('./modules/humanScope');
 const { assertToolArgsWithinLimit } = require('./modules/payloadLimits');
 const { referencesVault } = require('./modules/protectedToolArgs');
 const trust = require('./modules/trustRuntime');
@@ -48,6 +49,11 @@ const {
     createDefaultExecutionBridgeRegistry
 } = require('./modules/pluginBridgeRegistry');
 const jevThirdPartyRegistry = require('./modules/jevThirdPartyRegistry');
+const {
+    resolveRouteContract,
+    compileInfPlugin,
+    compileInfCatalog
+} = require('./modules/manifestContractCompiler');
 
 const PLUGIN_DIR = path.join(__dirname, 'Plugin');
 const manifestFileName = 'plugin-manifest.json';
@@ -170,6 +176,8 @@ class PluginManager extends EventEmitter {
         this.serviceModules = new Map();
         this.projectBasePath = null;
         this.individualPluginDescriptions = new Map(); // New map for individual descriptions
+        this.individualInfDescriptions = new Map(); // 对偶紧凑 Inf 契约表（与 VCPAllTools 物理隔离）
+        this.infCatalogText = '';
         this.debugMode = (process.env.DebugMode || "False").toLowerCase() === "true";
         this.webSocketServer = null; // 为 WebSocketServer 实例占位
         this.isReloading = false;
@@ -1160,8 +1168,17 @@ class PluginManager extends EventEmitter {
     }
 
     buildVCPDescription() {
-        this.individualPluginDescriptions.clear(); // Clear previous descriptions
-        let overallLog = ['[PluginManager] Building individual VCP descriptions:'];
+        if (!Object.prototype.hasOwnProperty.call(this, 'individualPluginDescriptions') || !(this.individualPluginDescriptions instanceof Map)) {
+            this.individualPluginDescriptions = new Map();
+        } else {
+            this.individualPluginDescriptions.clear();
+        }
+        if (!Object.prototype.hasOwnProperty.call(this, 'individualInfDescriptions') || !(this.individualInfDescriptions instanceof Map)) {
+            this.individualInfDescriptions = new Map();
+        } else {
+            this.individualInfDescriptions.clear();
+        }
+        let overallLog = ['[PluginManager] Building individual VCP & Inf descriptions:'];
 
         for (const plugin of this.plugins.values()) {
             if (plugin.agentCallable === false) continue;
@@ -1169,7 +1186,8 @@ class PluginManager extends EventEmitter {
                 let pluginSpecificDescriptions = [];
                 plugin.capabilities.invocationCommands.forEach(cmd => {
                     if (cmd.description) {
-                        let commandDescription = `- ${plugin.displayName} (${plugin.name}) - 命令: ${cmd.command || 'N/A'}:\n`; // Assuming cmd might have a 'command' field or similar identifier
+                        const route = resolveRouteContract(plugin, cmd);
+                        let commandDescription = `- ${plugin.displayName} (${plugin.name}) - ${route.legacyHeaderLabel}:\n`;
                         const indentedCmdDescription = cmd.description.split('\n').map(line => `    ${line}`).join('\n');
                         commandDescription += `${indentedCmdDescription}`;
 
@@ -1188,8 +1206,17 @@ class PluginManager extends EventEmitter {
                     this.individualPluginDescriptions.set(placeholderKey, fullDescriptionForPlugin);
                     overallLog.push(`  - Generated description for {{${placeholderKey}}} (Length: ${fullDescriptionForPlugin.length})`);
                 }
+
+                const compiledInf = compileInfPlugin(plugin);
+                if (compiledInf && compiledInf.infText) {
+                    const infPlaceholderKey = `Inf${plugin.name}`;
+                    this.individualInfDescriptions.set(infPlaceholderKey, compiledInf.infText);
+                    overallLog.push(`  - Generated Inf contract for {{${infPlaceholderKey}}} (Length: ${compiledInf.infText.length})`);
+                }
             }
         }
+
+        this.infCatalogText = compileInfCatalog(this.plugins.values());
 
         if (this.individualPluginDescriptions.size === 0) {
             overallLog.push("  - No VCP plugins with invocation commands found to generate descriptions for.");
@@ -1200,6 +1227,20 @@ class PluginManager extends EventEmitter {
     // New method to get all individual descriptions
     getIndividualPluginDescriptions() {
         return this.individualPluginDescriptions;
+    }
+
+    getIndividualInfDescriptions() {
+        if (!Object.prototype.hasOwnProperty.call(this, 'individualInfDescriptions') || !(this.individualInfDescriptions instanceof Map)) {
+            return new Map();
+        }
+        return this.individualInfDescriptions;
+    }
+
+    getInfCatalogText() {
+        if (Object.prototype.hasOwnProperty.call(this, 'infCatalogText') && typeof this.infCatalogText === 'string' && this.infCatalogText) {
+            return this.infCatalogText;
+        }
+        return compileInfCatalog(this.plugins ? this.plugins.values() : []);
     }
 
     /**
@@ -1304,25 +1345,47 @@ class PluginManager extends EventEmitter {
         return this.serviceModules.get(name)?.module;
     }
 
-    _executeDirectToolCallWithTimeout(plugin, toolName, serviceModule, pluginSpecificArgs, directContext) {
+    _executeDirectToolCallWithTimeout(plugin, toolName, serviceModule, pluginSpecificArgs, directContext, markOutcome) {
         const timeoutDuration = plugin.communication?.timeout || 60000;
+        const externalSignal = directContext?.callerSignal;
+        if (externalSignal?.aborted) {
+            const abortError = externalSignal.reason instanceof Error
+                ? externalSignal.reason
+                : Object.assign(new Error(`Plugin "${toolName}" direct tool call aborted.`), { name: 'AbortError', code: 'ABORT_ERR' });
+            return Promise.reject(abortError);
+        }
         const abortController = typeof AbortController === 'function'
             ? new AbortController()
             : null;
         if (abortController) {
             directContext.signal = abortController.signal;
         }
+        let snapshot;
+        Object.defineProperty(directContext, 'registerTimeoutSnapshot', {
+            configurable: true, value: provider => { if (typeof provider === 'function') snapshot = provider; }
+        });
         const directCallPromise = Promise.resolve().then(() => (
             serviceModule.processToolCall(pluginSpecificArgs, directContext)
         ));
 
         return new Promise((resolve, reject) => {
             let settled = false;
+            let removeExternalAbort = null;
+            const cleanup = () => {
+                clearTimeout(timeoutId);
+                if (removeExternalAbort) {
+                    removeExternalAbort();
+                    removeExternalAbort = null;
+                }
+            };
             const timeoutId = setTimeout(() => {
                 if (settled) return;
                 settled = true;
+                cleanup();
                 const timeoutError = new Error(`Plugin "${toolName}" direct tool call timed out after ${timeoutDuration}ms.`);
                 timeoutError.code = 'DIRECT_TOOL_TIMEOUT';
+                let report;
+                try { report = snapshot?.(); } catch { /* retain ordinary timeout */ }
                 if (abortController) {
                     try {
                         abortController.abort(timeoutError);
@@ -1330,20 +1393,42 @@ class PluginManager extends EventEmitter {
                         abortController.abort();
                     }
                 }
-                reject(timeoutError);
+                if (report?.status === 'success' && Array.isArray(report.result?.content)) {
+                    markOutcome?.('plugin_timeout_snapshot');
+                    resolve(report);
+                } else reject(timeoutError);
             }, timeoutDuration);
+
+            if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+                const onExternalAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    const abortError = externalSignal.reason instanceof Error
+                        ? externalSignal.reason
+                        : Object.assign(new Error(`Plugin "${toolName}" direct tool call aborted.`), { name: 'AbortError', code: 'ABORT_ERR' });
+                    if (abortController) {
+                        try { abortController.abort(abortError); } catch { abortController.abort(); }
+                    }
+                    reject(abortError);
+                };
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+                removeExternalAbort = () => {
+                    try { externalSignal.removeEventListener('abort', onExternalAbort); } catch { /* ignore */ }
+                };
+            }
 
             directCallPromise.then(
                 result => {
                     if (settled) return;
                     settled = true;
-                    clearTimeout(timeoutId);
+                    cleanup();
                     resolve(result);
                 },
                 error => {
                     if (settled) return;
                     settled = true;
-                    clearTimeout(timeoutId);
+                    cleanup();
                     reject(error);
                 }
             );
@@ -1423,6 +1508,7 @@ class PluginManager extends EventEmitter {
 
     async processToolCall(toolName, toolArgs, requestIp = null, sourceNode = null, executionOptions = {}) {
         assertToolArgsWithinLimit(toolArgs);
+        humanScope.assertTool(toolName, toolArgs || {});
         if (referencesVault(toolArgs) || trust.shellInputReferencesVaultDirectory(toolName, toolArgs)) {
             throw new Error('Tool arguments reference a protected resource.');
         }
@@ -1431,13 +1517,17 @@ class PluginManager extends EventEmitter {
             ? toolCallRecordStore.beginRecord({ toolName, args: toolArgs || {}, requestIp, sourceNode })
             : null;
 
+        const auditHandle = managedToolCallRecord || executionOptions?.toolCallRecordHandle;
+        const markOutcome = code => { if (auditHandle) auditHandle.outcomeCode = code; };
         let effectiveToolName = toolName;
         let effectiveExecutionOptions = executionOptions ? { ...executionOptions } : {};
         const pluginSpecificArgs = { ...toolArgs };
         let plugin = this.plugins.get(toolName);
 
         // A bound chat selects its manifest before approval.
-        const target = effectiveExecutionOptions.pinnedServerId;
+        // Policy-aware delegates must stay on the same host and async context.
+        const target = humanScope.current()?.allow && humanScope.isProxy(toolName)
+            ? 'local' : effectiveExecutionOptions.pinnedServerId;
         if (target === 'local') {
             if (plugin?.isDistributed) plugin = null;
         } else if (target) {
@@ -1535,11 +1625,13 @@ class PluginManager extends EventEmitter {
                 const timeoutId = setTimeout(() => {
                     if (this.pendingApprovals.has(requestId)) {
                         this.pendingApprovals.delete(requestId);
+                        markOutcome('approval_timeout');
                         reject(new Error(JSON.stringify({ plugin_error: `Manual approval for "${toolName}" timed out after ${timeoutDuration / 60000} minutes.` })));
                     }
                 }, timeoutDuration);
 
                 this.pendingApprovals.set(requestId, {
+                    markRejected: () => markOutcome('approval_rejected'),
                     resolve,
                     reject,
                     timeoutId,
@@ -1547,8 +1639,11 @@ class PluginManager extends EventEmitter {
                 });
             });
 
-            // 发送审核请求到管理面板
-            if (this.webSocketServer) {
+            let silentRecordWritten = false;
+            try {
+                if (!this.webSocketServer) {
+                    throw new Error(JSON.stringify({ plugin_error: 'WebSocketServer not initialized, cannot request manual approval.' }));
+                }
                 const approvalTtlMs = this.toolApprovalManager.getTimeoutMs();
                 const approvalArgs = jevReview ? jevToolReview.approvalArgs(pluginSpecificArgs) : pluginSpecificArgs;
                 const changePreview = buildToolChangePreview(approvalArgs);
@@ -1568,14 +1663,6 @@ class PluginManager extends EventEmitter {
                 };
                 this.webSocketServer.broadcast(approvalRequest, 'VCPLog');
                 console.log(`[PluginManager] 🔔 正在等待工具调用人工审核: ${toolName} (ID: ${requestId})`);
-            } else {
-                const pendingApproval = this.pendingApprovals.get(requestId);
-                if (pendingApproval) clearTimeout(pendingApproval.timeoutId);
-                this.pendingApprovals.delete(requestId);
-                throw new Error(JSON.stringify({ plugin_error: 'WebSocketServer not initialized, cannot request manual approval.' }));
-            }
-
-            try {
                 const approvalResult = await approvalPromise;
                 if (approvalResult && approvalResult.silentRejected === true) {
                     const userFeedback = typeof approvalResult.userFeedback === 'string'
@@ -1598,6 +1685,7 @@ class PluginManager extends EventEmitter {
                         error: silentRejectionRecord.message
                     });
 
+                    silentRecordWritten = true;
                     // 无用户输入：archery 语义生效，静默吞掉回执，AI 完全无感。
                     if (!userFeedback) {
                         if (this.debugMode) {
@@ -1624,6 +1712,15 @@ class PluginManager extends EventEmitter {
                     : '';
                 if (this.debugMode) console.log(`[PluginManager] Tool call for "${toolName}" (ID: ${requestId}) approved.`);
             } catch (error) {
+                const pending = this.pendingApprovals.get(requestId);
+                if (pending) {
+                    clearTimeout(pending.timeoutId);
+                    this.pendingApprovals.delete(requestId);
+                    markOutcome('approval_unavailable');
+                }
+                if (managedToolCallRecord && !silentRecordWritten) {
+                    toolCallRecordStore.finishRecord(managedToolCallRecord, { success: false, error });
+                }
                 if (this.debugMode) console.warn(`[PluginManager] Tool call for "${toolName}" (ID: ${requestId}) rejected: ${error.message}`);
                 throw error;
             }
@@ -1644,6 +1741,14 @@ class PluginManager extends EventEmitter {
         this.toolLifecycleVcpInfo.emit(lifecycleContext, 'start');
 
         try {
+            if (humanScope.current()?.allow) {
+                humanScope.assertTool(effectiveToolName, pluginSpecificArgs);
+                if ((humanScope.isProxy(effectiveToolName) || humanScope.isProxy(plugin.name)) &&
+                    (effectiveToolName !== plugin.name || plugin.isDistributed ||
+                     plugin.pluginType !== 'hybridservice' || plugin.communication?.protocol !== 'direct')) {
+                    throw humanScope.denied();
+                }
+            }
             const executionResult = await this.executionBridgeRegistry.execute(
                 plugin,
                 pluginSpecificArgs,
@@ -1653,6 +1758,7 @@ class PluginManager extends EventEmitter {
                     sourceNode,
                     executionOptions: effectiveExecutionOptions,
                     distributedRouter: this.distributedRouter,
+                    onDistributedOutcome: markOutcome,
                     onDistributedDispatch: target => toolCallRecordStore.recordDistributedTarget(
                         managedToolCallRecord || executionOptions?.toolCallRecordHandle, target
                     ),
@@ -1666,7 +1772,7 @@ class PluginManager extends EventEmitter {
                     },
                     getServiceModule: name => this.getServiceModule(name),
                     getDecryptedAuthCode: () => this._getDecryptedAuthCode(),
-                    executeDirectWithTimeout: (...args) => this._executeDirectToolCallWithTimeout(...args),
+                    executeDirectWithTimeout: (...args) => this._executeDirectToolCallWithTimeout(...args, markOutcome),
                     executeStdio: (...args) => this.executePlugin(...args),
                     triggerSleepDream: (...args) => this._tryTriggerDreamForVCPSleep(...args),
                     filterFuzzyDiff,
@@ -1776,6 +1882,8 @@ class PluginManager extends EventEmitter {
             } catch {
                 e = new Error('Tool output blocked: protection check failed.');
             }
+            if (e?.code === 'DIRECT_TOOL_TIMEOUT' || e?.code === 'STDIO_TOOL_TIMEOUT') markOutcome('plugin_timeout');
+            if (e?.code === 'DISTRIBUTED_TOOL_TIMEOUT') markOutcome('distributed_timeout');
             this.toolLifecycleVcpInfo.emit(lifecycleContext, 'error', { error: e });
             console.error(`[PluginManager processToolCall] Error during execution for plugin ${toolName}:`, e.message);
             let errorObject;
@@ -1916,6 +2024,14 @@ class PluginManager extends EventEmitter {
             console.log(`[PluginManager executePlugin] Prepared environment for async plugin ${pluginName}.`);
         }
 
+        const externalSignal = executionOptions?.signal || executionOptions?.callerSignal;
+        if (externalSignal?.aborted) {
+            const abortErr = externalSignal.reason instanceof Error
+                ? externalSignal.reason
+                : Object.assign(new Error(`Plugin "${pluginName}" execution aborted.`), { name: 'AbortError', code: 'ABORT_ERR' });
+            throw abortErr;
+        }
+
         return new Promise((resolve, reject) => {
             if (this.debugMode) console.log(`[PluginManager executePlugin Internal] For plugin "${pluginName}", manifest entryPoint command is: "${plugin.entryPoint.command}"`);
             const [command, ...args] = plugin.entryPoint.command.split(' ');
@@ -1935,6 +2051,13 @@ class PluginManager extends EventEmitter {
             let processExited = false;
             let initialResponseSent = false; // Flag for async plugins
             const isAsyncPlugin = plugin.pluginType === 'asynchronous';
+            let removeAbortListener = null;
+            const detachAbort = () => {
+                if (removeAbortListener) {
+                    removeAbortListener();
+                    removeAbortListener = null;
+                }
+            };
 
             // 线性 O(N) 括号深度平衡扫描器：支持嵌套对象、格式化换行与前置杂音日志，零正则回溯
             const extractFirstStatusJsonObject = (text) => {
@@ -2004,12 +2127,12 @@ class PluginManager extends EventEmitter {
                     // For async, if initial response not sent by timeout, it's an error for that phase
                     console.error(`[PluginManager executePlugin Internal] Async plugin "${pluginName}" initial response timed out after ${timeoutDuration}ms.`);
                     this._killProcessTree(pluginProcess.pid, pluginName);
-                    reject(new Error(`Plugin "${pluginName}" initial response timed out.`));
+                    reject(Object.assign(new Error(`Plugin "${pluginName}" initial response timed out.`), { code: 'STDIO_TOOL_TIMEOUT' }));
                 } else if (!processExited && !isAsyncPlugin) {
                     // For sync plugins, or if async initial response was sent but process hangs
                     console.error(`[PluginManager executePlugin Internal] Plugin "${pluginName}" execution timed out after ${timeoutDuration}ms.`);
                     this._killProcessTree(pluginProcess.pid, pluginName);
-                    reject(new Error(`Plugin "${pluginName}" execution timed out.`));
+                    reject(Object.assign(new Error(`Plugin "${pluginName}" execution timed out.`), { code: 'STDIO_TOOL_TIMEOUT' }));
                 } else if (!processExited && isAsyncPlugin && initialResponseSent) {
                     // Async plugin's initial response was sent, but the process is still running (e.g. for background tasks)
                     // We let it run, but log if it exceeds the overall timeout.
@@ -2039,8 +2162,30 @@ class PluginManager extends EventEmitter {
             };
 
             const noReplyTimerId = isArcheryNoReply ? setTimeout(() => {
-                resolveArcheryNoReplySilent(`no_response_after_${noReplyGraceMs}ms`);
+                if (resolveArcheryNoReplySilent(`no_response_after_${noReplyGraceMs}ms`)) detachAbort();
             }, noReplyGraceMs) : null;
+
+            if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+                const onAbort = () => {
+                    detachAbort();
+                    if (processExited || (isAsyncPlugin && initialResponseSent)) return;
+                    clearTimeout(timeoutId);
+                    if (noReplyTimerId) clearTimeout(noReplyTimerId);
+                    this._killProcessTree(pluginProcess.pid, pluginName);
+                    const abortErr = externalSignal.reason instanceof Error
+                        ? externalSignal.reason
+                        : Object.assign(new Error(`Plugin "${pluginName}" execution aborted.`), { name: 'AbortError', code: 'ABORT_ERR' });
+                    reject(abortErr);
+                };
+                if (externalSignal.aborted) {
+                    onAbort();
+                } else {
+                    externalSignal.addEventListener('abort', onAbort, { once: true });
+                    removeAbortListener = () => {
+                        try { externalSignal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+                    };
+                }
+            }
 
             pluginProcess.stdout.setEncoding('utf8');
             pluginProcess.stdout.on('data', (data) => {
@@ -2068,10 +2213,12 @@ class PluginManager extends EventEmitter {
                     outputChunks.length = 0; // 首包已提取，释放缓冲区防止后台长耗时任务 stdout 累积占内存
                     if (isArcheryNoReply && parsedOutput.status === "success") {
                         resolveArcheryNoReplySilent('initial_success_json');
+                        detachAbort();
                         return;
                     }
                     if (this.debugMode) console.log(`[PluginManager executePlugin Internal] Async plugin "${pluginName}" sent initial JSON response. Resolving promise.`);
                     initialResponseSent = true;
+                    detachAbort();
                     resolve(parsedOutput);
                 }
             });
@@ -2084,6 +2231,7 @@ class PluginManager extends EventEmitter {
 
             pluginProcess.on('error', (err) => {
                 processExited = true; clearTimeout(timeoutId);
+                detachAbort();
                 if (noReplyTimerId) clearTimeout(noReplyTimerId);
                 if (!initialResponseSent) { // Only reject if initial response (for async) or any response (for sync) hasn't been sent
                     reject(new Error(`Failed to start plugin "${pluginName}": ${err.message}`));
@@ -2094,6 +2242,7 @@ class PluginManager extends EventEmitter {
 
             pluginProcess.on('exit', (code, signal) => {
                 processExited = true;
+                detachAbort();
                 clearTimeout(timeoutId); // Clear the main timeout once the process exits.
                 if (noReplyTimerId) clearTimeout(noReplyTimerId);
 
@@ -2199,6 +2348,7 @@ class PluginManager extends EventEmitter {
 
             const normalizedReason = typeof reason === 'string' ? reason.trim() : '';
 
+            if (!approved) approval.markRejected?.();
             if (approved) {
                 if (this.debugMode && normalizedReason) {
                     console.log(`[PluginManager] Manual approval for ${requestId} included user note: ${normalizedReason.substring(0, 300)}`);
@@ -2510,6 +2660,9 @@ class PluginManager extends EventEmitter {
                 command: cmd.command || null,
                 name: cmd.name || null,
                 identifier,
+                shortDescription: cmd.shortDescription || null,
+                invocation: cmd.invocation || null,
+                parameters: cmd.parameters || cmd.args || null,
                 description: cmd.description || '',
                 example: cmd.example || null
             };
@@ -2520,6 +2673,7 @@ class PluginManager extends EventEmitter {
         const isDistributed = !!manifest.isDistributed;
         const commands = this._normalizePluginCommands(manifest);
         const placeholderKey = `VCP${manifest.name}`;
+        const infPlaceholderKey = `Inf${manifest.name}`;
         return {
             name: manifest.name,
             displayName: manifest.displayName || manifest.name,
@@ -2538,6 +2692,7 @@ class PluginManager extends EventEmitter {
             commands: commands.map(cmd => cmd.identifier),
             agentCallable: manifest.agentCallable !== false,
             placeholder: commands.length > 0 && manifest.agentCallable !== false ? `{{${placeholderKey}}}` : null,
+            infPlaceholder: commands.length > 0 && manifest.agentCallable !== false ? `{{${infPlaceholderKey}}}` : null,
             basePath: manifest.basePath || null,
             manifestFile: extra.manifestFile || (enabled ? manifestFileName : `${manifestFileName}.block`),
             folderName: extra.folderName || null
@@ -2632,7 +2787,9 @@ class PluginManager extends EventEmitter {
 
         const commands = this._normalizePluginCommands(manifest);
         const placeholderKey = `VCP${manifest.name}`;
+        const infPlaceholderKey = `Inf${manifest.name}`;
         const descriptionEntry = this.individualPluginDescriptions.get(placeholderKey) || null;
+        const infDescriptionEntry = this.getIndividualInfDescriptions().get(infPlaceholderKey) || null;
 
         return {
             status: 'success',
@@ -2646,6 +2803,7 @@ class PluginManager extends EventEmitter {
                 capabilities: manifest.capabilities || null,
                 commands,
                 placeholderDescription: descriptionEntry,
+                infPlaceholderDescription: infDescriptionEntry,
                 rawManifest: manifest
             }
         };
@@ -2933,6 +3091,9 @@ class PluginManager extends EventEmitter {
                 version: freshManifest.version,
                 author: freshManifest.author,
                 agentCallable: freshManifest.agentCallable,
+                shortDescription: freshManifest.shortDescription,
+                infDescription: freshManifest.infDescription,
+                invocation: freshManifest.invocation,
                 capabilities: mergedCapabilities,
                 // jev 声明是纯提示词素材，不影响运行实例，可随元数据热更新。
                 jev: freshManifest.jev

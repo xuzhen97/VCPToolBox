@@ -4,8 +4,15 @@ const { Readable } = require('node:stream');
 const { randomUUID } = require('node:crypto');
 const { PlanProtocolError } = require('./planProtocol');
 
+// The host's generic stream handler ends a stream that delivers no chunk for
+// 90 s by default. A long reasoning phase can stay silent for longer.
+const KEEPALIVE_MS = 30000;
+const KEEPALIVE = Buffer.from(': vmp-keepalive\n\n', 'utf8');
+
 const ERROR_CODES = new Map([
-    ['PLAN_USAGE_LIMIT', 'PROVIDER_QUOTA_EXCEEDED'],
+    // subscription_sharing_usage_limit_exceeded is a short-lived limit while several
+    // requests share one subscription; it clears within minutes, the quota is not used up.
+    ['PLAN_USAGE_LIMIT', 'PROVIDER_RATE_LIMITED'],
     ['PLAN_USAGE_UNAVAILABLE', 'PROVIDER_USAGE_UNAVAILABLE'],
     ['PLAN_RATE_LIMITED', 'PROVIDER_RATE_LIMITED'],
     ['PLAN_RATE_OR_USAGE_LIMIT', 'PROVIDER_RATE_LIMITED'],
@@ -58,12 +65,19 @@ function completedResponse(identity, result) {
         throw new PlanProtocolError('INVALID_PLAN_COMPLETION');
     }
     const usage = projectUsage(result.usage);
+    const hasReasoning = typeof result.reasoning === 'string' &&
+        result.reasoning.length > 0 && result.reasoning.isWellFormed();
+    const message = {
+        role: 'assistant',
+        content: result.text,
+        ...(hasReasoning ? { reasoning_content: result.reasoning } : {})
+    };
     return {
         ...identity,
         object: 'chat.completion',
         choices: [{
             index: 0,
-            message: { role: 'assistant', content: result.text },
+            message,
             finish_reason: 'stop'
         }],
         ...(usage ? { usage } : {})
@@ -84,21 +98,35 @@ function encodeChunk(identity, delta, finishReason = null, usage = null) {
 // Text fragments remain provisional until that point.
 async function* encodeEvents(identity, events, signal) {
     let terminal = null;
-    let started = false;
+    let sentRole = false;
+    let sentText = false;
+    let sentContent = '';
     for await (const event of events) {
         signal.throwIfAborted();
         if (terminal !== null) {
             throw new PlanProtocolError('PLAN_EVENT_AFTER_TERMINAL');
         }
-        if (event?.type === 'delta') {
+        if (event?.type === 'reasoning') {
+            if (typeof event.text !== 'string') {
+                throw new PlanProtocolError('INVALID_PLAN_EVENT');
+            }
+            if (!event.text.length) continue;
+            const delta = sentRole
+                ? { reasoning_content: event.text }
+                : { role: 'assistant', reasoning_content: event.text };
+            sentRole = true;
+            yield encodeChunk(identity, delta);
+        } else if (event?.type === 'delta') {
             if (typeof event.text !== 'string') {
                 throw new PlanProtocolError('INVALID_PLAN_TEXT_DELTA');
             }
             if (!event.text.length) continue;
-            const delta = started
+            const delta = sentRole
                 ? { content: event.text }
                 : { role: 'assistant', content: event.text };
-            started = true;
+            sentRole = true;
+            sentText = true;
+            sentContent += event.text;
             yield encodeChunk(identity, delta);
         } else if (event?.type === 'completed') {
             terminal = completedResponse(identity, event);
@@ -107,7 +135,30 @@ async function* encodeEvents(identity, events, signal) {
         }
     }
     signal.throwIfAborted();
-    if (!terminal || !started) {
+    if (!terminal) {
+        throw new PlanProtocolError('PLAN_MISSING_COMPLETION');
+    }
+    const finalText = terminal.choices?.[0]?.message?.content ?? '';
+    if (!sentText) {
+        if (typeof finalText === 'string' && finalText.length) {
+            const delta = sentRole
+                ? { content: finalText }
+                : { role: 'assistant', content: finalText };
+            sentRole = true;
+            sentText = true;
+            sentContent = finalText;
+            yield encodeChunk(identity, delta);
+        }
+    } else if (finalText !== sentContent) {
+        if (finalText.startsWith(sentContent)) {
+            const tail = finalText.slice(sentContent.length);
+            sentContent = finalText;
+            yield encodeChunk(identity, { content: tail });
+        } else {
+            throw new PlanProtocolError('PLAN_TEXT_MISMATCH');
+        }
+    }
+    if (!sentText) {
         throw new PlanProtocolError('PLAN_MISSING_COMPLETION');
     }
     yield encodeChunk(identity, {}, 'stop', terminal.usage ?? null);
@@ -137,16 +188,23 @@ function createBody(iterator, first, controller, signal) {
                 signal.throwIfAborted();
                 if (item.done) {
                     ended = true;
+                    clearInterval(keepalive);
                     this.push(null);
                     return;
                 }
                 this.push(item.value);
             }).catch(error => {
                 reading = false;
-                if (!this.destroyed) this.destroy(publicFailure(error));
+                if (this.destroyed) return;
+                // The public code alone cannot tell a dropped connection from a stall or a protocol error.
+                if (!signal.aborted) {
+                    console.warn(`[VMPChatGPT][stream-err] code=${error?.code ?? error?.name ?? 'UNKNOWN'} cause=${error?.cause?.code ?? error?.cause?.message ?? error?.message ?? 'none'}`);
+                }
+                this.destroy(publicFailure(error));
             });
         },
         destroy(error, done) {
+            clearInterval(keepalive);
             signal.removeEventListener('abort', cancel);
             buffered = null;
             controller.abort();
@@ -158,6 +216,13 @@ function createBody(iterator, first, controller, signal) {
             done(error);
         }
     });
+
+    // While the next upstream event is pending, send the host an SSE comment.
+    // It carries no content and does not renew the upstream idle timer.
+    const keepalive = setInterval(() => {
+        if (reading && !ended && !body.destroyed) body.push(KEEPALIVE);
+    }, KEEPALIVE_MS);
+    keepalive.unref?.();
 
     function cancel() {
         if (!body.destroyed && !ended) {
@@ -259,7 +324,10 @@ async function createVcpPlanResponse({ model, stream, signal, openText } = {}) {
                 }
                 if (event?.type === 'completed') {
                     terminal = completedResponse(identity, event);
-                } else if (event?.type !== 'delta' || typeof event.text !== 'string') {
+                } else if (
+                    (event?.type !== 'delta' && event?.type !== 'reasoning') ||
+                    typeof event.text !== 'string'
+                ) {
                     throw new PlanProtocolError('INVALID_PLAN_EVENT');
                 }
             }
@@ -297,4 +365,4 @@ async function createVcpPlanResponse({ model, stream, signal, openText } = {}) {
     }
 }
 
-module.exports = Object.freeze({ createVcpPlanResponse, publicFailure });
+module.exports = Object.freeze({ createVcpPlanResponse, publicFailure, projectUsage });
