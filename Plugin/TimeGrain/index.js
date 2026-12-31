@@ -4,10 +4,11 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const coreAffect = require('./core/affect');
-const { injectContext, findSlots } = require('./core/inject');
-const { resolveRequestIdentity, cleanName } = require('./core/identity');
+const { injectContext, injectTailContext, findSlots } = require('./core/inject');
+const { resolveRequestIdentity, cleanName, getTextContent } = require('./core/identity');
 const { detectScene, renderSoulContext } = require('./core/context');
 const { parseEnabledAgentsSpec, isAgentAllowedBySpec } = require('./core/agent-scope');
+const { buildAgentAliases } = require('./core/agent-aliases');
 const {
   inspectQueryCleanup,
   buildCleanSearchQuery,
@@ -148,6 +149,24 @@ function toNum(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function normalizeInjectPlacement(value) {
+  const v = String(value ?? '').trim().toLowerCase();
+  if (v === 'inline' || v === 'system') return 'inline';
+  return 'tail';
+}
+
+function computeLeadingSystemPrefixHash(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  const parts = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m?.role !== 'system') break;
+    parts.push(getTextContent(m.content));
+  }
+  if (parts.length === 0) return '';
+  return crypto.createHash('sha256').update(parts.join('\n\0\n'), 'utf8').digest('hex').slice(0, 12);
+}
+
 function parseList(value) {
   if (Array.isArray(value)) return value.map((s) => String(s).trim()).filter(Boolean);
   if (typeof value !== 'string' || !value.trim()) return [];
@@ -188,14 +207,22 @@ function loadEnvFile(envPath) {
 
 const QUIET_SKIP_RE = /\[\[QuietSkip\]\]/i;
 
-function hasDirectRunBinding(result, rec, chk, reservationId, { isClaimedByOther = null } = {}) {
-  if (reservationId && chk?.runId && chk.runId === reservationId) return true;
-  if (chk?.sourceNode === 'TimeGrain') {
-    if (typeof isClaimedByOther === 'function' && isClaimedByOther(chk, 'proactive', reservationId)) {
-      return false;
-    }
-    return true;
+function hasDirectRunBinding(result, rec, chk, reservationId, { isClaimedByOther = null, expectedTopicName = '', expectedMessage = '' } = {}) {
+  // Explicit runId conflict ALWAYS rejects first (even if sourceNode === 'TimeGrain').
+  if (reservationId && chk?.runId && chk.runId !== reservationId) {
+    return false;
   }
+  if (typeof isClaimedByOther === 'function' && isClaimedByOther(chk, 'proactive', reservationId)) {
+    return false;
+  }
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  if (expectedTopicName && chk?.topicName && chk.topicName !== expectedTopicName) {
+    return false;
+  }
+  if (expectedMessage && chk?.initialMessage && norm(chk.initialMessage) !== norm(expectedMessage)) {
+    return false;
+  }
+  if (reservationId && chk?.runId && chk.runId === reservationId) return true;
   if (result && typeof result === 'object') {
     const ids = [];
     if (result.recordId) ids.push(String(result.recordId).trim());
@@ -209,6 +236,15 @@ function hasDirectRunBinding(result, rec, chk, reservationId, { isClaimedByOther
     if (rec?.id && ids.includes(String(rec.id).trim())) return true;
     const directTopic = String(result.topicId || result.topic_id || '').trim();
     if (directTopic && chk?.topicId && directTopic === chk.topicId) return true;
+  }
+  if (chk?.sourceNode === 'TimeGrain' && !chk?.runId) {
+    if (expectedTopicName || expectedMessage) {
+      return Boolean(
+        (!expectedTopicName || chk?.topicName === expectedTopicName) &&
+        (!expectedMessage || (chk?.initialMessage && norm(chk.initialMessage) === norm(expectedMessage)))
+      );
+    }
+    return true;
   }
   return false;
 }
@@ -265,6 +301,8 @@ function createVcpAgentDispatcher(
       };
     }
 
+    const structuredHint = extractCreateTopicBlock(text);
+
     // Priority 2: Inspect host TopicSponsor records (including failed/running to explain evidence accurately)
     const recStore = toolCallRecordStore || loadToolCallRecordStore(projectRoot);
     const toolQuery = queryHostToolCallRecords(recStore, {
@@ -286,9 +324,16 @@ function createVcpAgentDispatcher(
         if (chk.verified && typeof isShareClaimedByOther === 'function' && isShareClaimedByOther(chk, 'proactive', ownerId)) {
           continue;
         }
+        if (chk.verified && ownerId && chk.runId && chk.runId !== ownerId) {
+          continue;
+        }
         sawTopicAttempt = true;
         if (chk.verified) {
-          if (hasDirectRunBinding(result, rec, chk, ownerId, { isClaimedByOther: isShareClaimedByOther })) {
+          if (hasDirectRunBinding(result, rec, chk, ownerId, {
+            isClaimedByOther: isShareClaimedByOther,
+            expectedTopicName: structuredHint?.topicName || '',
+            expectedMessage: structuredHint?.initialMessage || ''
+          })) {
             return {
               status: 'sent',
               delivered: true,
@@ -435,6 +480,28 @@ function createTimeGrainPlugin(options = {}) {
   const recentRecallDiagnostics = new Map(); // agentId -> bounded array (max 20)
   const inFlightPills = new Set();
   const lastLoggedInjectionByAgent = new Map();
+  const recentTurnRenderCache = new Map(); // agentId -> { key, placement, staticAnchorText, dynamicText, renderedText, renderedAt }
+  const lastMutationAtByAgent = new Map(); // agentId -> timestamp of last mutating tool call
+  const activeThreadSessionByAgent = new Map(); // agentId -> { conversationId, lastSeenAt, threadIds: Set }
+  const lastSystemPrefixByAgent = new Map(); // agentKey -> { hash, streak }
+  const TOOL_CONTINUATION_CACHE_TTL_MS = 120 * 1000;
+  const ACTIVE_THREAD_SESSION_HOLD_MS = 15 * 60 * 1000;
+
+  function trackSystemPrefixStability(agentId, isGroup, messages) {
+    const hash = computeLeadingSystemPrefixHash(messages);
+    if (!agentId || !hash) {
+      return { systemPrefixHash: hash, systemPrefixStable: false, systemPrefixStreak: 0 };
+    }
+    const key = `${agentId}:${isGroup ? 'group' : 'direct'}`;
+    const prev = lastSystemPrefixByAgent.get(key);
+    if (prev && prev.hash === hash) {
+      const nextStreak = (prev.streak || 1) + 1;
+      lastSystemPrefixByAgent.set(key, { hash, streak: nextStreak });
+      return { systemPrefixHash: hash, systemPrefixStable: true, systemPrefixStreak: nextStreak };
+    }
+    lastSystemPrefixByAgent.set(key, { hash, streak: 1 });
+    return { systemPrefixHash: hash, systemPrefixStable: false, systemPrefixStreak: 1 };
+  }
   let reqSeq = 0;
   const clock = typeof options.clock === 'function' ? options.clock : Date.now;
 
@@ -516,13 +583,16 @@ function createTimeGrainPlugin(options = {}) {
       enabledMode: enabledSpec.mode,
       enabledAgents,
       budget: Math.max(100, Math.min(4096, Math.round(toNum(pickCfg(cfg, 'CONTEXT_BUDGET'), 1100)))),
+      injectPlacement: normalizeInjectPlacement(pickCfg(cfg, 'INJECT_PLACEMENT')),
+      cacheBreakpoint: toBool(pickCfg(cfg, 'CACHE_BREAKPOINT'), false),
       driftInterval: Math.max(0, Math.round(toNum(pickCfg(cfg, 'DRIFT_CHECK_TURNS'), 20))),
       reflectNudgeTurns: Math.max(0, Math.round(toNum(pickCfg(cfg, 'REFLECT_NUDGE_TURNS'), 8))),
       reflectEnabled: toBool(pickCfg(cfg, 'REFLECT_ENABLED'), false),
       mentionCooldownHours: Math.max(0, toNum(pickCfg(cfg, 'MENTION_COOLDOWN_HOURS'), 4)),
       proactiveEnabled: toBool(pickCfg(cfg, 'PROACTIVE_ENABLED'), false),
       leisureEnabled: toBool(pickCfg(cfg, 'LEISURE_ENABLED'), false),
-      detailedRecallDiagnostics: toBool(pickCfg(cfg, 'RECALL_DIAGNOSTICS_DETAIL'), false)
+      detailedRecallDiagnostics: toBool(pickCfg(cfg, 'RECALL_DIAGNOSTICS_DETAIL'), false),
+      allowGroupPrivateContext: toBool(pickCfg(cfg, 'ALLOW_GROUP_PRIVATE_CONTEXT'), false)
     };
 
     const worksRoot = options.worksDir || (dbPath !== ':memory:' ? path.join(path.dirname(dbPath), 'works') : null);
@@ -741,7 +811,7 @@ function createTimeGrainPlugin(options = {}) {
     console.log(
       `[TimeGrain] Initialized. db=${dbPath}, agents=${enabledSpec.mode === 'none' ? 'none' : enabledSpec.mode === 'list' ? enabledAgents.join(',') : 'all'}, contextBridge=${memoryBridge.hasContextBridge}, proactive=${runtimeConfig.proactiveEnabled}`
     );
-    return { status: 'initialized', version: '1.1.0' };
+    return { status: 'initialized', version: '1.1.3' };
   }
 
   async function processMessages(messages, requestConfig = {}) {
@@ -783,6 +853,53 @@ function createTimeGrainPlugin(options = {}) {
         : (identity.searchQuery ?? queryCleanup.searchQuery ?? buildCleanSearchQuery(effectiveUserText));
       const scene = detectScene(searchQuery || (queryCleanup.strippedWrappers?.length > 0 ? '' : effectiveUserText));
       const paused = meta.paused === 1;
+      const isGroupRestricted = Boolean(identity.isGroup && !runtimeConfig.allowGroupPrivateContext);
+      if (isGroupRestricted) {
+        const cleared = injectContext(messages, '', requestConfig?.signal, { targetAgentName: agentId, allowEmpty: true });
+        recordSkip({ agentId, reason: 'group_private_blocked', scene, detail: identity.conversationId || 'group' });
+        if (runtimeConfig.debug) {
+          console.log(`[TimeGrain] group privacy guard active for ${agentId}; skipped private context injection`);
+        }
+        return cleared.injected ? cleared.messages : messages;
+      }
+
+      const placement = runtimeConfig.injectPlacement === 'inline' ? 'inline' : 'tail';
+      const applyInjection = (targetMessages, staticText, dynamicText, inlineText) => {
+        if (placement === 'tail') {
+          return injectTailContext(targetMessages, {
+            staticText,
+            dynamicText,
+            targetAgentName: agentId,
+            realUserIndex: identity.realUserIndex,
+            cacheBreakpoint: Boolean(runtimeConfig.cacheBreakpoint),
+            signal: requestConfig?.signal
+          });
+        }
+        const res = injectContext(targetMessages, inlineText, requestConfig?.signal, { targetAgentName: agentId });
+        return { ...res, tailInserted: false, tailIndex: -1, cacheIndex: -1 };
+      };
+
+      const contCacheKey = `${agentId}|${identity.conversationId || ''}|${searchQuery}`;
+      if (identity.isToolContinuation && !paused) {
+        const cached = recentTurnRenderCache.get(agentId);
+        const lastMutAt = lastMutationAtByAgent.get(agentId) || 0;
+        const metaUpdatedAt = Number(meta.updated_at || 0);
+        if (
+          cached &&
+          cached.key === contCacheKey &&
+          cached.placement === placement &&
+          now - cached.renderedAt <= TOOL_CONTINUATION_CACHE_TTL_MS &&
+          lastMutAt <= cached.renderedAt &&
+          metaUpdatedAt <= cached.renderedAt
+        ) {
+          const reused = applyInjection(messages, cached.staticAnchorText, cached.dynamicText, cached.renderedText);
+          if (runtimeConfig.debug) {
+            console.log(`[TimeGrain] Reused same-turn context for ${agentId} on tool continuation (${placement})`);
+          }
+          return reused.injected ? reused.messages : messages;
+        }
+      }
+
       const requestId = `req_${now}_${++reqSeq}`;
       const diagCollector = { stages: Object.create(null) };
       const ragContext = paused ? null : extractRecalledDiaryContext(identity.systemSegments || identity.systemText);
@@ -795,12 +912,19 @@ function createTimeGrainPlugin(options = {}) {
       try {
         const affects = paused ? [] : store.listAffects(agentId, { includeResolved: true });
         const cooldownMs = runtimeConfig.mentionCooldownHours * 3600000;
-        const threads = paused ? [] : store.listThreads(agentId, {
-          statuses: ['open'],
-          now,
-          respectCooldown: cooldownMs > 0,
-          cooldownMs
-        });
+        const prevThreadSession = activeThreadSessionByAgent.get(agentId);
+        const sameActiveThreadSession = Boolean(
+          prevThreadSession &&
+          identity.conversationId &&
+          identity.conversationId !== 'unknown' &&
+          prevThreadSession.conversationId === identity.conversationId &&
+          now - prevThreadSession.lastSeenAt <= ACTIVE_THREAD_SESSION_HOLD_MS
+        );
+        const heldThreadIds = sameActiveThreadSession ? prevThreadSession.threadIds : new Set();
+        const allOpenThreads = paused ? [] : store.listThreads(agentId, { statuses: ['open'], now });
+        const threads = cooldownMs > 0
+          ? allOpenThreads.filter((t) => heldThreadIds.has(t.id) || !t.last_mentioned_at || now - t.last_mentioned_at >= cooldownMs)
+          : allOpenThreads;
         const milestones = paused ? [] : store.getUpcomingMilestones(agentId, now);
         const familyPulse = paused ? [] : store.listFamilyPulse(agentId, now, 2);
         const facts = paused ? [] : store.getActiveFactsForScene(agentId, scene, now);
@@ -885,7 +1009,7 @@ function createTimeGrainPlugin(options = {}) {
           isSingletonPreferenceKey
         });
 
-        const injected = injectContext(messages, rendered.text, requestConfig?.signal, { targetAgentName: agentId });
+        const injected = applyInjection(messages, rendered.staticAnchorText, rendered.dynamicText, rendered.text);
         if (!injected.injected) {
           if (injected.reason === 'invalid_context') {
             recordSkip({ agentId, reason: 'invalid_context', scene, detail: identity.identitySource });
@@ -894,6 +1018,19 @@ function createTimeGrainPlugin(options = {}) {
             console.log(`[TimeGrain] skipped: ${injected.reason} (${agentId})`);
           }
           return messages;
+        }
+
+        const prefixStability = trackSystemPrefixStability(agentId, Boolean(identity.isGroup), injected.messages);
+
+        if (!paused) {
+          recentTurnRenderCache.set(agentId, {
+            key: contCacheKey,
+            placement,
+            staticAnchorText: rendered.staticAnchorText,
+            dynamicText: rendered.dynamicText,
+            renderedText: rendered.text,
+            renderedAt: now
+          });
         }
 
         const factDiag = rendered.factDiagnostics || {
@@ -905,49 +1042,56 @@ function createTimeGrainPlugin(options = {}) {
           trace: []
         };
         const includePrivateText = Boolean(runtimeConfig.detailedRecallDiagnostics);
-        recordRecallDiagnostic(agentId, {
-          requestId,
-          timestamp: now,
-          conversationId: identity.conversationId,
-          conversationIdSource: identity.conversationIdSource || 'unknown',
-          isGenuineUserTurn: Boolean(identity.isRealUserDirect),
-          scene,
-          paused,
-          rawQueryLength: queryCleanup.rawLength,
-          cleanQueryLength: queryCleanup.cleanLength,
-          strippedWrappers: queryCleanup.strippedWrappers,
-          ...(includePrivateText ? { queryPreview: searchQuery.slice(0, 200) } : {}),
-          vectorPrep,
-          ragCollaboration: summarizeRagCollaboration(ragContext),
-          stages: diagCollector.stages,
-          candidateCount: factDiag.candidateCount,
-          renderedFactCount: factDiag.renderedFactCount,
-          coveredFactCount: factDiag.coveredFactCount,
-          groupedCount: factDiag.groupedCount,
-          conflictCount: staleConflicts.length,
-          usedChars: rendered.usedChars,
-          budget: runtimeConfig.budget,
-          includedKeys: rendered.includedKeys,
-          trace: factDiag.trace.map((item) => ({
-            id: item.id,
-            key: includePrivateText ? item.key : undefined,
-            category: item.category,
-            scope: item.scope,
-            topicGroup: item.topicGroup,
-            isTemp: item.isTemp,
-            isOperationalLog: item.isOperationalLog,
-            lex: item.lex,
-            sem: item.sem,
-            fused: item.fused,
-            channel: item.channel,
-            ragTopicCueHit: item.ragTopicCueHit,
-            associationSource: item.associationSource,
-            rank: item.rank,
-            selected: item.selected,
-            absorbedInto: item.absorbedInto,
-            dropReason: item.dropReason
-          }))
-        });
+        if (!identity.isToolContinuation) {
+          recordRecallDiagnostic(agentId, {
+            requestId,
+            timestamp: now,
+            conversationId: identity.conversationId,
+            conversationIdSource: identity.conversationIdSource || 'unknown',
+            isGenuineUserTurn: Boolean(identity.isRealUserDirect),
+            scene,
+            paused,
+            rawQueryLength: queryCleanup.rawLength,
+            cleanQueryLength: queryCleanup.cleanLength,
+            strippedWrappers: queryCleanup.strippedWrappers,
+            ...(includePrivateText ? { queryPreview: searchQuery.slice(0, 200) } : {}),
+            vectorPrep,
+            ragCollaboration: summarizeRagCollaboration(ragContext),
+            stages: diagCollector.stages,
+            candidateCount: factDiag.candidateCount,
+            renderedFactCount: factDiag.renderedFactCount,
+            coveredFactCount: factDiag.coveredFactCount,
+            groupedCount: factDiag.groupedCount,
+            conflictCount: staleConflicts.length,
+            usedChars: rendered.usedChars,
+            budget: runtimeConfig.budget,
+            placement,
+            tailInserted: Boolean(injected.tailInserted),
+            systemPrefixHash: prefixStability.systemPrefixHash,
+            systemPrefixStable: prefixStability.systemPrefixStable,
+            systemPrefixStreak: prefixStability.systemPrefixStreak,
+            includedKeys: rendered.includedKeys,
+            trace: factDiag.trace.map((item) => ({
+              id: item.id,
+              key: includePrivateText ? item.key : undefined,
+              category: item.category,
+              scope: item.scope,
+              topicGroup: item.topicGroup,
+              isTemp: item.isTemp,
+              isOperationalLog: item.isOperationalLog,
+              lex: item.lex,
+              sem: item.sem,
+              fused: item.fused,
+              channel: item.channel,
+              ragTopicCueHit: item.ragTopicCueHit,
+              associationSource: item.associationSource,
+              rank: item.rank,
+              selected: item.selected,
+              absorbedInto: item.absorbedInto,
+              dropReason: item.dropReason
+            }))
+          });
+        }
 
         const injSig = `${identity.conversationId}|${scene}|${rendered.consumedPillIds.join(',')}|${rendered.text}`;
         const prevInj = lastLoggedInjectionByAgent.get(agentId);
@@ -979,7 +1123,17 @@ function createTimeGrainPlugin(options = {}) {
             store.consumePills(agentId, rendered.consumedPillIds, now);
           }
           if (rendered.mentionedThreadIds.length > 0) {
-            store.recordThreadMentions(rendered.mentionedThreadIds, now);
+            const newlyMentionedIds = rendered.mentionedThreadIds.filter((id) => !heldThreadIds.has(id));
+            if (newlyMentionedIds.length > 0) {
+              store.recordThreadMentions(newlyMentionedIds, now);
+            }
+            if (identity.conversationId && identity.conversationId !== 'unknown') {
+              activeThreadSessionByAgent.set(agentId, {
+                conversationId: identity.conversationId,
+                lastSeenAt: now,
+                threadIds: new Set([...heldThreadIds, ...rendered.mentionedThreadIds])
+              });
+            }
           }
         }
 
@@ -1010,7 +1164,14 @@ function createTimeGrainPlugin(options = {}) {
     if (!callerAgent || store?.getMeta(callerAgent)?.paused !== 1) {
       reflector?.notifyActivity?.(callerAgent || null);
     }
-    return toolHandler.processToolCall(args, directContext);
+    const res = await toolHandler.processToolCall(args, directContext);
+    const cmd = String(args?.command || '').trim().toLowerCase();
+    const act = String(args?.action || '').trim().toLowerCase();
+    const isReadOnlyCall = cmd === 'inspect' || ['list', 'status', 'read_work'].includes(act);
+    if (callerAgent && !isReadOnlyCall && res?.status !== 'error') {
+      lastMutationAtByAgent.set(callerAgent, clock());
+    }
+    return res;
   }
 
   async function shutdown() {
@@ -1037,6 +1198,10 @@ function createTimeGrainPlugin(options = {}) {
     recentSkips.length = 0;
     recentRecallDiagnostics.clear();
     lastLoggedInjectionByAgent.clear();
+    recentTurnRenderCache.clear();
+    lastMutationAtByAgent.clear();
+    activeThreadSessionByAgent.clear();
+    lastSystemPrefixByAgent.clear();
     initialized = false;
   }
 
@@ -1160,6 +1325,7 @@ function createTimeGrainPlugin(options = {}) {
       readOnly: true,
       scene: rendered.scene,
       budget: runtimeConfig.budget || 1100,
+      placement: runtimeConfig.injectPlacement === 'inline' ? 'inline' : 'tail',
       usedChars: rendered.usedChars,
       charCount: Array.from(rendered.text).length,
       text: rendered.text,
@@ -1232,6 +1398,16 @@ function createTimeGrainPlugin(options = {}) {
     if (hasCfg(patch, 'CONTEXT_BUDGET')) {
       runtimeConfig.budget = Math.max(100, Math.min(4096, Math.round(toNum(pickCfg(patch, 'CONTEXT_BUDGET'), runtimeConfig.budget || 1100))));
     }
+    if (hasCfg(patch, 'INJECT_PLACEMENT')) {
+      const nextPlacement = normalizeInjectPlacement(pickCfg(patch, 'INJECT_PLACEMENT'));
+      if (nextPlacement !== runtimeConfig.injectPlacement) {
+        runtimeConfig.injectPlacement = nextPlacement;
+        recentTurnRenderCache.clear();
+      }
+    }
+    if (hasCfg(patch, 'CACHE_BREAKPOINT')) {
+      runtimeConfig.cacheBreakpoint = toBool(pickCfg(patch, 'CACHE_BREAKPOINT'), false);
+    }
     if (hasCfg(patch, 'DRIFT_CHECK_TURNS')) {
       runtimeConfig.driftInterval = Math.max(0, Math.round(toNum(pickCfg(patch, 'DRIFT_CHECK_TURNS'), 20)));
     }
@@ -1288,7 +1464,7 @@ function createTimeGrainPlugin(options = {}) {
   function inspect() {
     return {
       initialized,
-      version: '1.1.0',
+      version: '1.1.3',
       hasContextBridge: Boolean(memoryBridge?.hasContextBridge),
       hasSemanticBridge: Boolean(memoryBridge?.hasSemanticBridge),
       config: { ...runtimeConfig },
@@ -1306,6 +1482,9 @@ function createTimeGrainPlugin(options = {}) {
       : runtimeConfig.enabledMode === 'list'
         ? runtimeConfig.enabledAgents
         : store.listAgents().map((a) => a.agent_id);
+    const agentAssistantConfigPath = options.agentAssistantConfigPath
+      || path.join(options.projectRoot || path.resolve(__dirname, '..', '..'), 'Plugin', 'AgentAssistant', 'config.json');
+    const aliasMap = buildAgentAliases(names, agentAssistantConfigPath);
 
     const agents = names.map((name) => {
       const meta = store.getMeta(name) || {
@@ -1324,6 +1503,7 @@ function createTimeGrainPlugin(options = {}) {
       const hasPendingContinuation = store.listPendingContinuations(name).length > 0;
       return {
         name,
+        aliases: aliasMap[name] || [name],
         paused: meta.paused === 1,
         turnCount: meta.turn_count || 0,
         lastUserAt: meta.last_user_at ? new Date(meta.last_user_at).toISOString() : null,
@@ -1398,7 +1578,7 @@ function createTimeGrainPlugin(options = {}) {
 
     return {
       status: 'success',
-      version: '1.1.0',
+      version: '1.1.3',
       timestamp: new Date(now).toISOString(),
       agents,
       focus

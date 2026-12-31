@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
 const { parseEnabledAgentsSpec, serializeEnabledAgentsSpec } = require('../core/agent-scope');
+const { buildAgentAliases } = require('../core/agent-aliases');
 
 const AGENTSOUL_SLOT_RE = /(?:\{\{(?:TimeGrain|AgentSoul)(?:::\s*[^\}\r\n]+)?\}\}|\[\[(?:TimeGrain|AgentSoul)::\s*[^\]\r\n]+\]\])/;
 const SYSTEM_HELPER_AGENT_RE = /^(?:Dream.+|MemoMaster)$/i;
@@ -15,8 +16,11 @@ const OFFICIAL_PRESET_AGENTS = new Set([
 const EDITABLE_CONFIG_KEYS = new Set([
   'TIMEGRAIN_ENABLED_AGENTS',
   'TIMEGRAIN_CONTEXT_BUDGET',
+  'TIMEGRAIN_INJECT_PLACEMENT',
+  'TIMEGRAIN_CACHE_BREAKPOINT',
   'TIMEGRAIN_DRIFT_CHECK_TURNS',
   'TIMEGRAIN_MENTION_COOLDOWN_HOURS',
+  'TIMEGRAIN_ALLOW_GROUP_PRIVATE_CONTEXT',
   'TIMEGRAIN_PROACTIVE_ENABLED',
   'TIMEGRAIN_QUIET_START',
   'TIMEGRAIN_QUIET_END',
@@ -226,6 +230,8 @@ function createTimeGrainRouter(options = {}) {
   const legacyDbPath = path.join(pluginRoot, 'data', 'agentsoul.sqlite');
   const defaultDbPath = fs.existsSync(tgDbPath) ? tgDbPath : (fs.existsSync(legacyDbPath) ? legacyDbPath : tgDbPath);
   const agentDir = options.agentDir || path.join(projectRoot, 'Agent');
+  const agentAssistantConfigPath = options.agentAssistantConfigPath
+    || path.join(projectRoot, 'Plugin', 'AgentAssistant', 'config.json');
   const configEnvPath = options.configEnvPath || path.join(pluginRoot, 'config.env');
   const dailyNoteRoot = options.dailyNoteDir || (
     fs.existsSync(path.join(projectRoot, 'dailynote'))
@@ -718,6 +724,7 @@ function createTimeGrainRouter(options = {}) {
     const { finiteNum } = schedulerMod;
     const now = Date.now();
     const { env, enabledSpec, names } = resolveVisibleAgentNames(store);
+    const aliasMap = buildAgentAliases(names, agentAssistantConfigPath);
     const agents = names.map((name) => {
       const meta = store.getMeta(name) || {
         paused: 0,
@@ -738,6 +745,7 @@ function createTimeGrainRouter(options = {}) {
       const pendingContinuation = store.listPendingContinuations(name)[0] || null;
       return {
         name,
+        aliases: aliasMap[name] || [name],
         paused: meta.paused === 1,
         turnCount: meta.turn_count,
         lastUserAt: meta.last_user_at ? new Date(meta.last_user_at).toISOString() : null,
@@ -793,9 +801,11 @@ function createTimeGrainRouter(options = {}) {
 
     return res.json({
       status: 'success',
-      version: '1.1.0',
+      version: '1.1.3',
       live,
       contextBudget: inspectData?.config?.budget || getConfiguredBudget(),
+      injectPlacement: inspectData?.config?.injectPlacement || (String(pickEnv(readEnvMap(configEnvPath), 'INJECT_PLACEMENT') || 'tail').trim().toLowerCase() === 'inline' ? 'inline' : 'tail'),
+      cacheBreakpoint: inspectData?.config?.cacheBreakpoint ?? (String(pickEnv(readEnvMap(configEnvPath), 'CACHE_BREAKPOINT') || 'false').trim().toLowerCase() === 'true'),
       globalProactiveToday: store.countGlobalProactiveToday(now),
       maxGlobalDailyProactive: maxProactive,
       proactiveEnabled: Boolean(scheduler?.config?.enabled),
@@ -1887,7 +1897,8 @@ function createTimeGrainRouter(options = {}) {
       triggerCue: req.body?.triggerCue || '',
       guidance: req.body?.guidance,
       evidenceNote: req.body?.evidenceNote || '管理端添加',
-      status: req.body?.status === 'active' ? 'active' : 'trial'
+      status: req.body?.status === 'active' ? 'active' : 'trial',
+      allowResurrectRetired: true
     });
     return res.json({ status: 'success', experience: row });
   }));
